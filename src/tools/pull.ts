@@ -14,6 +14,7 @@ import { validateProjectRelativePath } from "../utils/path-guard.js";
 import { changeAction, diffMarkdown, inScope, scopedComparison, type ScopedComparison } from "./diff.js";
 import { bindingFor, compareSync, localPath, projectFor, type Project } from "./project.js";
 import { actionAnnotations, buildProgressHandler, formatErrorResult, formatSuccessResult, type ToolRuntimeDeps } from "./shared.js";
+import { formatPullPathsMarkdown } from "./format.js";
 
 function describeChanges({ changes, info, local, remote, recovery, scope, foldersToCreate }: ScopedComparison) {
   const differences = changes.filter(c => c.status !== "converged").map(c => ({
@@ -223,7 +224,9 @@ async function pull(deps: ToolRuntimeDeps, project: Project, args: z.infer<typeo
       "Pull cancelled at a file boundary. Completed files and their baselines were saved.", { details: data });
   }
   return formatSuccessResult(
-    `Applied ${result.applied.length} files in \`${info.localRoot}\`. Preserved ${description.conflicts.length} conflicts.`, data,
+    `Applied ${result.applied.length} files in \`${info.localRoot}\`. Preserved ${description.conflicts.length} conflicts.`,
+    data,
+    { markdown: formatPullPathsMarkdown(result.applied, description.conflicts) },
   );
 }
 

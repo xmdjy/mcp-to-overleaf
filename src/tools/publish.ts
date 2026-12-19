@@ -10,6 +10,7 @@ import { compareSync, projectFor, type Project } from "./project.js";
 import { scopedComparison } from "./diff.js";
 import { planJson } from "./pull.js";
 import { actionAnnotations, formatErrorResult, formatSuccessResult, type ToolRuntimeDeps } from "./shared.js";
+import { formatPublishOpsMarkdown } from "./format.js";
 
 const publishSchema = z.object({
   project: z.string().min(1),
@@ -40,6 +41,7 @@ function recordedResult({ state }: ToolRuntimeDeps, plan: ChangeSetRecord) {
       publicationId, changeSetId, transport, status, operations, requiresPull: concurrent,
       ...risks,
     },
+    { markdown: formatPublishOpsMarkdown(operations) },
   );
 }
 

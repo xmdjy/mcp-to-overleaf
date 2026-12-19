@@ -50,7 +50,27 @@ export function formatErrorResult(cause: unknown): CallToolResult {
       ? cause
       : new OverleafMcpError("CAPABILITY_UNAVAILABLE", "Could not complete the operation.");
   const { code, message, retryable, nextAction, suggestedArgs, details } = error;
-  const text = "**" + code + "** " + message + (nextAction ? "\n\n" + nextAction : "");
+  const hints: string[] = [];
+  if (details && typeof details === "object") {
+    if (typeof details.buildId === "string") hints.push("Build: `" + details.buildId + "`");
+    if (Array.isArray(details.candidates) && details.candidates.length) {
+      hints.push("Candidates: " + details.candidates.slice(0, 20).map(c => "`" + String(c) + "`").join(", "));
+    }
+    if (Array.isArray(details.paths) && details.paths.length) {
+      hints.push("Paths: " + details.paths.slice(0, 20).map(p => "`" + String(p) + "`").join(", "));
+    }
+    if (Array.isArray(details.operations) && details.operations.length) {
+      const ops = (details.operations as { status?: string; kind?: string; path?: string }[])
+        .slice(0, 20)
+        .map(op => `- [${op.status ?? "unknown"}] ${op.kind ?? "op"} \`${op.path ?? ""}\``);
+      hints.push("Operations:\n" + ops.join("\n"));
+    }
+  }
+  const text = [
+    "**" + code + "** " + message,
+    ...hints,
+    nextAction,
+  ].filter(Boolean).join("\n\n");
   return {
     isError: true,
     ...formatSuccessResult(text, {

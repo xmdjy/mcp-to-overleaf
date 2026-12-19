@@ -6,6 +6,7 @@ import { OverleafMcpError } from "../overleaf/errors.js";
 import { resolveProject } from "../overleaf/project-resolver.js";
 import { buildComparison, recoverProject, scanLocal, webFor, workspaceInfo } from "./project.js";
 import { formatErrorResult, formatSuccessResult, readOnlyAnnotations, type ToolRuntimeDeps } from "./shared.js";
+import { formatArtifactMarkdown } from "./format.js";
 
 const positive = z.number().int().positive().safe();
 const artifactSchema = z.object({
@@ -50,15 +51,18 @@ export function registerArtifact(server: McpServer, deps: ToolRuntimeDeps) {
           return web.syncCode(context, locate, signal);
         },
       });
+      const { metadataSuffix, verbatimSuffix } = formatArtifactMarkdown(args.kind, data, images.length);
       const message = [
         `**${args.kind}** for build \`${build.buildId}\`.`,
         data.stale && "This build could not be confirmed current.",
         data.pdfPath && `PDF at \`${data.pdfPath}\`.`,
         data.renderFallback && "No page image rendered.",
-      ].filter(Boolean).join(" ");
+      ].filter(Boolean).join(" ") + metadataSuffix;
       const { log, ...metadata } = data;
-      const result = formatSuccessResult(message, { ...metadata, untrusted: true },
-        args.kind === "log" ? { fields: { log } } : undefined);
+      const result = formatSuccessResult(message, { ...metadata, untrusted: true }, {
+        ...(args.kind === "log" ? { fields: { log } } : {}),
+        ...(verbatimSuffix ? { markdown: verbatimSuffix } : {}),
+      });
       result.content.push(...images);
       return result;
     } catch (error) {

@@ -130,11 +130,17 @@ export function registerStatus(server: McpServer, deps: ToolRuntimeDeps) {
         const text = [
           "**" + status.profile + "** at " + status.origin,
           status.project && "Project " + status.project.projectId + " · " + (status.project.syncBackend ?? "unbound"),
+          details?.workspace && "localRoot" in details.workspace && details.workspace.localRoot &&
+            "Workspace `" + details.workspace.localRoot + "`",
           details && "detection" in details && details.detection &&
             "Root " + details.root + " · " + details.detection.engine + " (" + details.detection.source + ")",
+          details && "candidates" in details && Array.isArray(details.candidates) && details.candidates.length > 1 &&
+            "Root candidates: " + details.candidates.map(c => "`" + c + "`").join(", "),
           details && "rootError" in details && details.rootError?.message,
           "Web " + status.auth.web + " · Git " + status.auth.git,
           details?.sync && "requiresPull" in details.sync && details.sync.requiresPull && "Reconcile with overleaf_pull before publishing.",
+          details?.sync && "incoming" in details.sync &&
+            `Sync: ${details.sync.incoming} incoming, ${details.sync.outgoing} outgoing, ${details.sync.conflicts} conflicts`,
           details?.sync && "localDiverged" in details.sync && details.sync.localDiverged && "Local edits differ from the baseline.",
           details?.latestBuild && `Latest build ${details.latestBuild.buildId} · ${details.latestBuild.stale ? "stale" : details.latestBuild.status}`,
           "Local tools " + (tools.join(", ") || "none detected"),

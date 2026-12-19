@@ -10,6 +10,7 @@ import type { ProjectBinding, SourceSnapshot } from "../overleaf/types.js";
 import { analyzeManuscript } from "./manuscript.js";
 import { bindingFor, compareSources, gitFor, projectFor, scanLocal, webFor, workspaceInfo } from "./project.js";
 import { actionAnnotations, buildProgressHandler, formatErrorResult, formatSuccessResult, type ToolRuntimeDeps } from "./shared.js";
+import { formatBuildDetailsMarkdown } from "./format.js";
 
 const buildSchema = z.object({
   project: z.string().min(1),
@@ -169,7 +170,8 @@ export function registerBuild(server: McpServer, deps: ToolRuntimeDeps) {
             (summary.sourceVerification === "matched" ? "" : " The remote source could not be confirmed unchanged.")
           : summary.compatibilityWarning ? " " + summary.compatibilityWarning : "";
         return formatSuccessResult(
-          `**${target} build ${summary.status}** · ${summary.errors} errors, ${summary.warnings} warnings. Build \`${summary.buildId}\`.${notice}`,
+          `**${target} build ${summary.status}** · ${summary.errors} errors, ${summary.warnings} warnings. Build \`${summary.buildId}\`.${notice}` +
+            formatBuildDetailsMarkdown(summary),
           { ...summary, projectId: project.projectId, untrusted: true },
         );
       } finally {
