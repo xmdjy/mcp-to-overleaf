@@ -206,6 +206,7 @@ function busy() {
 function stateError(error: unknown): OverleafMcpError {
   if (error instanceof OverleafMcpError) return error;
   const code = (error as { errcode?: number }).errcode;
+  if (code === 13) return new OverleafMcpError("STORAGE_FULL", "Free disk space for the state database.");
   if (code === 5 || code === 6) return busy(); // SQLITE_BUSY, SQLITE_LOCKED
   if (code && (code & 255) === 19) return new OverleafMcpError("INVALID_ARGS", "Invalid or duplicate state record.");
   return new OverleafMcpError("CAPABILITY_UNAVAILABLE", "Cannot access the private state database.");

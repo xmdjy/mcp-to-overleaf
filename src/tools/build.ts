@@ -92,6 +92,9 @@ async function workspaceSource(deps: ToolRuntimeDeps, binding: ProjectBinding, s
 async function prepareBuild(
   deps: ToolRuntimeDeps, runner: CompileRunner, binding: ProjectBinding, args: BuildArgs, signal: AbortSignal,
 ) {
+  if (binding.syncBackend === "local" && !workspaceInfo(deps, binding).exists) {
+    throw new OverleafMcpError("INVALID_PATH", "Restore the local project directory before building.");
+  }
   const explicit = args.target && args.target !== "auto" ? args.target : undefined;
   if (explicit && explicit !== "remote" && !deps.config.allowLocalCompile) {
     throw new OverleafMcpError("POLICY_DENIED", "Local compilation is disabled.");

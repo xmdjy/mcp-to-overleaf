@@ -116,6 +116,9 @@ export async function runProjects(args: string[], config: Config) {
     if (compileTarget !== undefined && compileTarget !== "remote" && compileTarget !== "docker" &&
         compileTarget !== "latexmk" && compileTarget !== "tectonic") usage();
     const directory = values["local-root"];
+    if (backend === "local" && !directory) {
+      throw new OverleafMcpError("INVALID_PATH", "Local-only projects require an existing --local-root directory.");
+    }
     const localRoot = directory === undefined ? undefined : validateWorkspaceRoot(config, directory);
     if (localRoot && !statSync(localRoot, { throwIfNoEntry: false })?.isDirectory()) {
       throw new OverleafMcpError("INVALID_PATH", "The local root must be an existing directory.");

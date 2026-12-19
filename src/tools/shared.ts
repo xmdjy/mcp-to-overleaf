@@ -6,7 +6,7 @@ import type { PublicationStore } from "../overleaf/publication.js";
 import type { CredentialStore } from "../overleaf/credentials.js";
 import type { WebTransport } from "../backends/web/transport.js";
 import type { Capabilities } from "../overleaf/capabilities.js";
-import { OverleafMcpError } from "../overleaf/errors.js";
+import { classifySystemError, OverleafMcpError } from "../overleaf/errors.js";
 import { redact, redactMetadata } from "../utils/redact.js";
 
 export interface ToolRuntimeDeps {
@@ -48,7 +48,7 @@ export function formatErrorResult(cause: unknown): CallToolResult {
   const error =
     cause instanceof OverleafMcpError
       ? cause
-      : new OverleafMcpError("CAPABILITY_UNAVAILABLE", "Could not complete the operation.");
+      : classifySystemError(cause) ?? new OverleafMcpError("CAPABILITY_UNAVAILABLE", "Could not complete the operation.");
   const { code, message, retryable, nextAction, suggestedArgs, details } = error;
   const hints: string[] = [];
   if (details && typeof details === "object") {

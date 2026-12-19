@@ -2,7 +2,7 @@ import { isUtf8 } from "node:buffer";
 import { collectMissingParents } from "../backends/web/assets.js";
 import { MAX_FILE_READ_BYTES } from "../config.js";
 import { OverleafMcpError } from "../overleaf/errors.js";
-import type { Change } from "../overleaf/reconcile.js";
+import { checkPullLayout, type Change } from "../overleaf/reconcile.js";
 import { normalizeWebText, readBlob, readRegularFile, sha256, workspaceFile } from "../overleaf/snapshot.js";
 import { unifiedDiff } from "../utils/diff.js";
 import type { compareSync } from "./project.js";
@@ -17,6 +17,15 @@ export function inScope(path: string, scope?: string) {
 // can reach review warnings, baselines, pull writes and publication backends.
 export function scopedComparison(comparison: Comparison, direction: "pull" | "publish", scope?: string) {
   const changes = comparison.changes.filter(c => inScope(c.path, scope));
+  if (direction === "pull") {
+    // Association belongs to the entire workspace, including paths outside the preview.
+    if (scope && comparison.changes.some(c => c.local && c.status === "first_association_conflict" && !inScope(c.path, scope))) {
+      throw new OverleafMcpError("SYNC_CONFLICT", "Unassociated local files exist outside the pull scope.", {
+        nextAction: "Preview the whole project and reconcile existing local files before a scoped pull.",
+      });
+    }
+    checkPullLayout(comparison.info.localRoot, changes);
+  }
   const missing = new Set<string>();
   if (direction === "publish" && comparison.transport === "web-ot") {
     const existing = new Set(comparison.remote.folderIds.map(([path]) => path));
@@ -52,32 +61,36 @@ export async function diffMarkdown(
   const hunks: string[] = [];
   let remaining = 128 * 1024;
   const budget = { remaining: 2_000_000 };
+  const sizeOf = (entry?: Change["local"]) => entry ? entry.size ?? Infinity : 0;
   const size = (n?: number) => n === undefined ? "absent" : n + " B";
   for (const change of changes) {
     const { local, remote, status, path } = change;
     if (status === "converged") continue;
     if (signal.aborted) throw new OverleafMcpError("CANCELLED", "Diff cancelled.");
     paths.push(`${status} ${changeAction(change)}  local ${size(local?.size)}  remote ${size(remote?.size)}  ${path}`);
-    if (!local || !remote) continue;
-    if (remaining < 1024 || Math.max(local.size ?? Infinity, remote.size ?? Infinity) > MAX_FILE_READ_BYTES) {
+    if (remaining < 1024 || Math.max(sizeOf(local), sizeOf(remote)) > MAX_FILE_READ_BYTES) {
       paths[paths.length - 1] += "  [diff omitted: size limit]";
       continue;
     }
-    const bytes = await readRegularFile(workspaceFile(info.localRoot, path), MAX_FILE_READ_BYTES);
-    if (sha256(bytes) !== local.sha256) {
+    const bytes = local ? await readRegularFile(workspaceFile(info.localRoot, path), MAX_FILE_READ_BYTES) : Buffer.alloc(0);
+    if (local && sha256(bytes) !== local.sha256) {
       throw new OverleafMcpError("STALE_BASE", "Workspace changed while generating the diff. Preview again.");
     }
-    const original = await readBlob(home, remote.sha256);
+    const original = remote ? await readBlob(home, remote.sha256) : Buffer.alloc(0);
     if ([bytes, original].some(b => b.includes(0) || !isUtf8(b))) {
       paths[paths.length - 1] += "  [binary or non-UTF-8]";
       continue;
     }
-    const localText = transport === "web-ot" && remote.kind === "doc" ? normalizeWebText(bytes.toString()) : bytes.toString();
-    const from = direction === "publish" ? "remote" : "local";
-    const to = direction === "publish" ? "local" : "remote";
-    const [before, after] = direction === "publish" ? [original.toString(), localText] : [localText, original.toString()];
+    const webDoc = transport === "web-ot" && (remote ?? change.base ?? local)?.kind === "doc";
+    const localText = webDoc ? normalizeWebText(bytes.toString()) : bytes.toString();
+    const localName = local ? "local/" + path : "/dev/null";
+    const remoteName = remote ? "remote/" + path : "/dev/null";
+    const outgoing = status === "outgoing" || (status !== "incoming" && direction === "publish");
+    const [from, to, before, after] = outgoing
+      ? [remoteName, localName, original.toString(), localText]
+      : [localName, remoteName, localText, original.toString()];
     const { body, truncated } = unifiedDiff(before, after, Math.min(remaining, 16384), budget);
-    const hunk = `--- ${from}/${path}\n+++ ${to}/${path}\n${body}` + (truncated ? "[diff truncated]\n" : "");
+    const hunk = `--- ${from}\n+++ ${to}\n${body}` + (truncated ? "[diff truncated]\n" : "");
     remaining -= Buffer.byteLength(hunk);
     hunks.push(hunk);
   }

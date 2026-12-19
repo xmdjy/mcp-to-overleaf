@@ -358,3 +358,16 @@ it("applies only a component-bounded Git directory scope on first pull and subse
   expect(git(remote, "show", "HEAD:notes/sub/two.tex")).toBe("B2");
   expect(git(remote, "diff", "--name-only", "HEAD^", "HEAD")).toBe("notes/one.tex\nnotes/sub/two.tex");
 }, 30000);
+
+it("rejects directory-to-file pulls before deleting any children", async () => {
+  bareRemote(root, { "chapter/body.tex": "text" });
+  await call("pull", { action: "materialize" });
+  const oid = git(remote, "rev-parse", "HEAD:chapter/body.tex");
+  git(remote, "read-tree", "--empty");
+  git(remote, "update-index", "--add", "--cacheinfo", "100644", oid, "chapter");
+  git(remote, "update-ref", "HEAD", git(remote, "commit-tree", git(remote, "write-tree"), "-p", "HEAD", "-m", "rename"));
+  expect(await call("pull", { action: "preview" })).toMatchObject({
+    error: { code: "SYNC_CONFLICT", details: { paths: ["chapter"] } },
+  });
+  expect(readFileSync(join(workspace, "chapter/body.tex"), "utf8")).toBe("text");
+});

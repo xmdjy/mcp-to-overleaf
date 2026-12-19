@@ -22,6 +22,7 @@ const help = [
   "For terminal auth, paste browser cURL, Cookie header, session value or Git token at the hidden prompt.",
   "Never pass credentials as arguments. File credentials require --file-store or",
   "OVERLEAF_MCP_ALLOW_FILE_CREDENTIALS=true (also required for file access over MCP).",
+  "Local-only bindings require --local-root DIR.",
   "Set OVERLEAF_MCP_ALLOWED_ROOTS before binding an existing local directory.",
 ].join("\n");
 

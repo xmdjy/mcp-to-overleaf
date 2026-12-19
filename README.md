@@ -243,6 +243,13 @@ codex mcp add overleaf -- node /absolute/path/to/mcp-to-overleaf/dist/index.js
 | `OVERLEAF_MCP_CHANGESET_TTL_MS` | `900000` | Diff 预览 `changeSetId` 有效期（60000–3600000 毫秒） |
 | `OVERLEAF_MCP_LOG_LEVEL` | `info` | `stderr` 日志级别（`debug` / `info` / `warn` / `error`） |
 
+### 同步与缓存维护
+
+- 使用 `--sync-backend local` 时，必须用 `--local-root` 指定已存在的目录。如果目录丢失，请先恢复目录再检查源码或编译。
+- 首次按路径拉取时，范围外存在未确认的本地差异会触发 `SYNC_CONFLICT`。请预览整个项目并核对已有文件。若文件与目录同名，请备份并移开冲突项，再重新预览。拉取不会自动删除目录。
+- 对已拉取的 Web 项目，`overleaf_status` 设置 `refresh: true` 后会将远端构建与工作区和 Web 源码分别比较。任一侧的 `workspaceStale` 或 `remoteStale` 为真时，`stale` 为真。
+- 创建预览时会清理已过期且没有发布记录的预览。服务在没有其他工具使用缓存时按需检查源码缓存，每个进程最多每小时清理一次。未引用的缓存文件保留至写入后 24 小时，总量超过 1 GiB 时优先清理较早的文件。同步基线、有效预览和待恢复操作引用的文件受保护，发布回执保留。
+
 > **合规与安全提示**：请仅访问你拥有合法权限的账号与项目，遵守所在机构的数据管理规范与 Overleaf 服务条款（Overleaf 托管版对非官方自动化接口存在条款限制，免费账号 Web 会话模式仅供用户自持凭证使用，遇到人机验证请始终在浏览器亲自完成）。请妥善保护 `~/.mcp-to-overleaf` 目录，其中包含未发表手稿缓存与构建产物。
 
 ---

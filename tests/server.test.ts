@@ -339,6 +339,15 @@ it("selects the Git snapshot consistently before a workspace has a baseline", as
   }
 }, 15000);
 
+it.each([
+  ["EACCES", "ACCESS_DENIED"], ["ENOENT", "INVALID_PATH"], ["ETIMEDOUT", "TIMEOUT"],
+  ["ECONNRESET", "NETWORK_ERROR"], ["ABORT_ERR", "CANCELLED"], ["ENOSPC", "STORAGE_FULL"],
+])("classifies %s without exposing system details", (code, expected) => {
+  const result = formatErrorResult(Object.assign(new Error("SECRET"), { code, path: "SECRET" }));
+  expect(result.structuredContent).toMatchObject({ error: { code: expected } });
+  expect(JSON.stringify(result)).not.toContain("SECRET");
+});
+
 it("sanitizes both error channels including nested details", () => {
   const result = formatErrorResult(
     new OverleafMcpError("PARTIAL_WRITE", "Cookie: foo=SECRET", {
@@ -390,6 +399,8 @@ it("supports CLI binding, listing and removal without touching the local manuscr
   await runCli(["projects", "remove", "paper"], env);
   await runCli(["projects", "--bindings", "--json"], env);
   expect(JSON.parse(String(output.mock.calls.at(-1)?.[0]))).toEqual([]);
+  await expect(runCli(["projects", "add", "offline", projectId, "--sync-backend", "local"], env))
+    .rejects.toMatchObject({ code: "INVALID_PATH" });
   await expect(runCli(["projects", "add", "x", projectId, "--local-root", tmpdir()], env)).rejects.toMatchObject({
     code: "POLICY_DENIED",
   });
@@ -484,6 +495,74 @@ describe("manuscript workflow over MCP", () => {
     return structuredContent!;
   }
   const pull = (action: string, args = {}) => call("pull", { action, ...args });
+
+  it("compares refreshed remote builds with both sources", async () => {
+    const { localRoot } = await pull("materialize");
+    await call("build", { target: "remote" });
+    expect(await call("status", { refresh: true })).toMatchObject({
+      latestBuild: { stale: false, workspaceStale: false, remoteStale: false },
+    });
+    web.second = "changed chapter";
+    expect(await call("status", { refresh: true })).toMatchObject({
+      sync: { incoming: 1 },
+      latestBuild: { stale: true, workspaceStale: false, remoteStale: true },
+    });
+    web.second = "world";
+    writeFileSync(join(String(localRoot), "second.tex"), "unpublished");
+    expect(await call("status", { refresh: true })).toMatchObject({
+      latestBuild: { stale: true, workspaceStale: true, remoteStale: false },
+    });
+  });
+
+  it("never substitutes Web files for a missing local-only directory", async () => {
+    state.saveBinding({ origin, projectId, alias: "offline", workspaceId: "offline", profile: "default",
+      syncBackend: "local", reviewPolicy: "warn", roots: [], include: [], exclude: [] });
+    for (const view of ["tree", "outline", "source", "checks", "references"]) {
+      expect(await call("inspect", { view, path: "main.tex" })).toMatchObject({ error: { code: "INVALID_PATH" } });
+    }
+    expect(await call("build", {})).toMatchObject({ error: { code: "INVALID_PATH" } });
+    expect(web.requests).toHaveLength(0);
+  });
+
+  it("does not associate unrelated local files through a matching scoped pull", async () => {
+    const localRoot = realpathSync(allowed);
+    writeFileSync(join(localRoot, "main.tex"), web.main);
+    writeFileSync(join(localRoot, "notes.txt"), "private draft");
+    state.saveBinding({ origin, projectId, alias: "paper", localRoot, workspaceId: "paper", profile: "default",
+      syncBackend: "web", reviewPolicy: "warn", roots: [], include: [], exclude: [] });
+    expect(await call("inspect", { view: "diff", direction: "pull", path: "main.tex" }))
+      .toMatchObject({ error: { code: "SYNC_CONFLICT" } });
+    expect(await call("inspect", { view: "diff", path: "notes.txt" })).toMatchObject({
+      changes: [{ path: "notes.txt", status: "first_association_conflict" }],
+    });
+  });
+
+  it("rechecks the layout on apply before consuming a preview or modifying files", async () => {
+    const { localRoot } = await pull("materialize");
+    const main = join(String(localRoot), "main.tex");
+    web.main = "changed";
+    web.assets.set("figures/new.pdf", Buffer.from("new file"));
+    web.project.rootFolder[0].folders[0].fileRefs.push({ _id: "f2", name: "new.pdf" });
+    const { changeSetId } = await pull("preview");
+    const dir = join(String(localRoot), "figures/new.pdf");
+    mkdirSync(dir);
+    expect(await pull("apply", { changeSetId })).toMatchObject({ error: { code: "SYNC_CONFLICT" } });
+    expect(readFileSync(main, "utf8")).toBe("hello");
+    expect(state.getChangeSet(String(changeSetId))?.consumedAt).toBeUndefined();
+    rmSync(dir, { recursive: true });
+    expect(await pull("apply", { changeSetId })).toMatchObject({ applied: ["figures/new.pdf", "main.tex"] });
+  });
+
+  it("shows bounded text for additions and deletions in publish previews", async () => {
+    const { localRoot } = await pull("materialize");
+    writeFileSync(join(String(localRoot), "new.tex"), "new content");
+    rmSync(join(String(localRoot), "second.tex"));
+    const result = CallToolResultSchema.parse(await client.callTool({
+      name: "overleaf_inspect", arguments: { project: projectId, view: "diff" },
+    }));
+    expect(result.content[0].text).toContain("--- /dev/null\n+++ local/new.tex\n@@ -0,0 +1,1 @@\n+new content");
+    expect(result.content[0].text).toContain("--- remote/second.tex\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-world");
+  });
 
   it("analyzes the verified Web root and then follows the edited workspace across all static views", async () => {
     web.project.compiler = "xelatex";

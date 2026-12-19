@@ -3,7 +3,7 @@ import { link, mkdtemp, rename, rmdir, unlink, writeFile } from "node:fs/promise
 import { basename, dirname, join } from "node:path";
 import { MAX_ASSET_BYTES } from "../config.js";
 import { assertNoCaseCollisions } from "../utils/path-guard.js";
-import { OverleafMcpError, type OverleafErrorCode } from "./errors.js";
+import { classifySystemError, OverleafMcpError, type OverleafErrorCode } from "./errors.js";
 import { createIgnoreMatcher, PULL_STAGING_PREFIX } from "./policy.js";
 import { readBlob, readRegularFile, sha256, workspaceFile, workspaceTarget } from "./snapshot.js";
 import type { PullIntent, StateStore } from "./state-store.js";
@@ -215,6 +215,32 @@ async function applyFile(homeDir: string, root: string, { path, base, local, rem
   await finishFile(root, intent, journal, false);
 }
 
+/** Check all additions before any deletions. A directory can contain unmanaged
+ * files, so never remove it automatically to make room for a remote file. */
+export function checkPullLayout(root: string, changes: Change[]) {
+  const blocked = new Set<string>();
+  for (const { status, path, local, remote } of changes) {
+    if (status !== "incoming" || local || !remote) continue;
+    const parts = path.split("/");
+    let current = root;
+    for (const [index, part] of parts.entries()) {
+      current = join(current, part);
+      const existing = lstatSync(current, { throwIfNoEntry: false });
+      if (!existing) break;
+      if (!existing.isDirectory() || index === parts.length - 1) {
+        blocked.add(parts.slice(0, index + 1).join("/"));
+        break;
+      }
+    }
+  }
+  if (blocked.size) {
+    throw new OverleafMcpError("SYNC_CONFLICT", "Local paths block incoming files.", {
+      details: { paths: [...blocked] },
+      nextAction: "Preserve and move the conflicting files or directories, then preview again.",
+    });
+  }
+}
+
 /** Finish each file and its baseline before observing cancellation at the next boundary. */
 export async function applyIncoming(
   homeDir: string, root: string, changes: Change[], signal?: AbortSignal, journal?: PullJournal,
@@ -234,7 +260,7 @@ export async function applyIncoming(
       await applyFile(homeDir, root, change, journal);
       applied.push(path);
     } catch (error) {
-      const code = error instanceof OverleafMcpError ? error.code : "PARTIAL_WRITE";
+      const code = error instanceof OverleafMcpError ? error.code : classifySystemError(error)?.code ?? "PARTIAL_WRITE";
       const recoveryPath = error instanceof OverleafMcpError && error.details?.recoveryPath;
       failed.push({ path, code, ...(typeof recoveryPath === "string" && { recoveryPath }) });
     }

@@ -178,6 +178,13 @@ All names below have the prefix `OVERLEAF_MCP_`. Set them for both the CLI and t
 | `CHANGESET_TTL_MS` | `900000` | Preview lifetime, 60000–3600000 ms |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error` |
 
+### Sync and cache maintenance
+
+- With `--sync-backend local`, specify an existing directory with `--local-root`. Restore a missing directory before inspecting source files or building.
+- A first scoped pull returns `SYNC_CONFLICT` if there are unresolved local differences outside the scope. Preview the full project and reconcile existing files. For file/directory collisions, back up and move the conflicting paths before previewing again. Pull never removes directories automatically.
+- For a materialized Web project, `overleaf_status` with `refresh: true` compares a remote build with both the workspace and the Web source. Either `workspaceStale` or `remoteStale` makes `stale` true.
+- Creating a preview removes expired previews without publication records. When no other tool is using the cache, each server process checks on demand at most once per hour. Unreferenced source blobs expire 24 hours after creation, with the oldest removed earlier above a combined 1 GiB. Baselines, live previews and pending recovery operations protect their referenced blobs. Publication receipts are retained.
+
 Use only accounts and projects you are authorized to access. Follow your institution's data-handling rules and the service terms. Complete browser challenges in the browser. Protect the private state directory because it can contain manuscripts, figures and review-sensitive outputs.
 
 ## Development

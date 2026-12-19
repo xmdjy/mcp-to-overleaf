@@ -55,6 +55,9 @@ export const inspectSchema = z
 async function inspectFiles(deps: ToolRuntimeDeps, project: Project, args: z.infer<typeof inspectSchema>, signal: AbortSignal) {
   const info = project.binding && workspaceInfo(deps, project.binding);
   const useWorkspace = info?.useWorkspace;
+  if (!useWorkspace && project.binding?.syncBackend === "local") {
+    throw new OverleafMcpError("INVALID_PATH", "Restore the local project directory before inspecting files.");
+  }
   const analyze = args.view === "outline" || args.view === "references" || args.view === "checks";
   const path = args.view === "source" && args.path ? validateProjectRelativePath(args.path) : undefined;
   if (args.view === "source" && !path) {

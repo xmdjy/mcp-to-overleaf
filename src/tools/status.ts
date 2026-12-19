@@ -77,8 +77,15 @@ async function projectStatus(deps: ToolRuntimeDeps, project: Project, refresh: b
       if (binding.syncBackend === "git") release = deps.state.acquireProjectLock(project);
       const { changes, remote, local, localDiverged, info: current } = await compareSync(deps, binding, signal, "status");
       const refreshed = { ...current, rootDoc: remote.root, compiler: remote.compiler };
+      const workspaceBuild = build(buildComparison(local, current, latest?.target));
+      const compareRemote = latest?.target === "remote" && remote.backend === "web";
+      const remoteBuild = compareRemote ? build(remote, "web") : undefined;
+      const latestBuild = remoteBuild && workspaceBuild && current.useWorkspace
+        ? { ...workspaceBuild, stalenessBasis: "workspace_and_web", workspaceStale: workspaceBuild.stale,
+            remoteStale: remoteBuild.stale, stale: workspaceBuild.stale || remoteBuild.stale }
+        : remoteBuild ?? workspaceBuild;
       return {
-        workspace, latestBuild: build(buildComparison(local, info, latest?.target)),
+        workspace, latestBuild,
         ...await (current.useWorkspace ? analysis(local, refreshed) : analysis(remote)),
         sync: {
           ...baseline, snapshotId: local.snapshotId, localDiverged, remoteSnapshotId: remote.snapshotId,
@@ -142,6 +149,8 @@ export function registerStatus(server: McpServer, deps: ToolRuntimeDeps) {
           details?.sync && "incoming" in details.sync &&
             `Sync: ${details.sync.incoming} incoming, ${details.sync.outgoing} outgoing, ${details.sync.conflicts} conflicts`,
           details?.sync && "localDiverged" in details.sync && details.sync.localDiverged && "Local edits differ from the baseline.",
+          details?.latestBuild && "remoteStale" in details.latestBuild &&
+            `Build comparison: workspace ${details.latestBuild.workspaceStale ? "stale" : "current"}, Web ${details.latestBuild.remoteStale ? "stale" : "current"}`,
           details?.latestBuild && `Latest build ${details.latestBuild.buildId} · ${details.latestBuild.stale ? "stale" : details.latestBuild.status}`,
           "Local tools " + (tools.join(", ") || "none detected"),
         ]

@@ -28,6 +28,7 @@ export type OverleafErrorCode =
   | "ARTIFACT_EXPIRED"
   | "RATE_LIMITED"
   | "NETWORK_ERROR"
+  | "STORAGE_FULL"
   | "TIMEOUT"
   | "CANCELLED"
   | "OUTPUT_LIMIT_EXCEEDED";
@@ -57,4 +58,25 @@ export class OverleafMcpError extends Error {
     this.suggestedArgs = options.suggestedArgs;
     this.details = options.details;
   }
+}
+
+// Never echo platform messages, filenames, URLs or nested causes into MCP output.
+export function classifySystemError(error: unknown): OverleafMcpError | undefined {
+  if (!(error instanceof Error)) return;
+  switch ((error as NodeJS.ErrnoException).code) {
+    case "EACCES": case "EPERM": case "EROFS":
+      return new OverleafMcpError("ACCESS_DENIED", "Check local file and directory permissions.");
+    case "ENOENT": case "ENOTDIR": case "EISDIR": case "ELOOP":
+      return new OverleafMcpError("INVALID_PATH", "A required path is missing or has an unexpected type.");
+    case "ENOSPC": case "EDQUOT":
+      return new OverleafMcpError("STORAGE_FULL", "Free disk space or check the storage quota.");
+    case "ABORT_ERR":
+      return new OverleafMcpError("CANCELLED", "Operation cancelled.");
+    case "ETIMEDOUT":
+      return new OverleafMcpError("TIMEOUT", "The operation timed out.");
+    case "ECONNRESET": case "ECONNREFUSED": case "ENOTFOUND": case "EAI_AGAIN": case "ENETUNREACH":
+      return new OverleafMcpError("NETWORK_ERROR", "Check network connectivity and the configured origin.");
+  }
+  if (error.name === "AbortError") return new OverleafMcpError("CANCELLED", "Operation cancelled.");
+  if (error.name === "TimeoutError") return new OverleafMcpError("TIMEOUT", "The operation timed out.");
 }
