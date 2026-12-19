@@ -197,6 +197,48 @@ describe("private state", () => {
     rmSync(homeDir, { force: true, recursive: true });
   });
 
+  it("collects only unused blobs and expired previews while retaining publication receipts", async () => {
+    const cached = (name: string) => storeBlob(homeDir, Buffer.from(name));
+    const orphan = await cached("unused");
+    const base = await cached("baseline");
+    const live = await cached("preview");
+    const pending = await cached("interrupted publication");
+    const incoming = await cached("interrupted pull");
+    store.beginPullFile(binding, {
+      path: "pending.tex", stage: "stage", stageId: "stage-id", incomingId: "file-id",
+      remote: { path: "pending.tex", kind: "doc", sha256: incoming },
+    });
+    const path = (hash: string) => join(homeDir, "blobs", hash);
+    store.saveBaseline({ projectKey: plan.projectKey, path: "main.tex", kind: "doc",
+      sha256: base, baseBlobId: base, updatedAt: Date.now() });
+    const expired = store.createChangeSet(plan);
+    store.addWarning(expired.changeSetId, "main.tex", "REVIEW_METADATA_AT_RISK");
+    const receipt = store.createChangeSet({ ...plan, planJson: JSON.stringify({ changes: [{ localHash: pending }] }) });
+    const publication = store.createPublication(receipt.changeSetId, [{ kind: "update_doc", path: "main.tex" }]);
+    const other = open();
+    const release = other.beginCacheUse();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(Date.now() + 2 * 86400000);
+    const current = store.createChangeSet({ ...plan, planJson: JSON.stringify({ changes: [{ remoteHash: live }] }) });
+    try {
+      store.beginCacheUse()();
+      expect(existsSync(path(orphan))).toBe(true);
+      release();
+      store.beginCacheUse()();
+    } finally {
+      other.close();
+    }
+    expect(existsSync(path(orphan))).toBe(false);
+    expect(existsSync(path(base))).toBe(true);
+    expect(existsSync(path(live))).toBe(true);
+    expect(existsSync(path(pending))).toBe(true);
+    expect(existsSync(path(incoming))).toBe(true);
+    expect(store.getChangeSet(expired.changeSetId)).toBeUndefined();
+    expect(store.listWarnings(expired.changeSetId)).toEqual([]);
+    expect(store.getChangeSet(current.changeSetId)).toBeDefined();
+    expect(store.getChangeSet(receipt.changeSetId)?.publicationId).toBe(publication.publicationId);
+  });
+
   it("round trips bindings and revision metadata privately across restarts", () => {
     const baseline = {
       projectKey: plan.projectKey,

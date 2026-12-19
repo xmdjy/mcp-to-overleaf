@@ -12,7 +12,7 @@ import { redact, redactMetadata } from "../utils/redact.js";
 export interface ToolRuntimeDeps {
   config: Config;
   state: PublicationStore & Pick<StateStore,
-    | "listBindings" | "close" | "getBinding" | "saveBinding" | "listBaselines" | "recordPull"
+    | "beginCacheUse" | "listBindings" | "close" | "getBinding" | "saveBinding" | "listBaselines" | "recordPull"
     | "beginPullFile" | "pendingPull" | "clearPullFile"
     | "getWorkspaceSync" | "assertWorkspaceAvailable" | "acquireProjectLock" | "createChangeSet" | "consumeChangeSet"
     | "getBuild" | "saveBuild" | "latestBuild" | "pruneBuilds"

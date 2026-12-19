@@ -61,7 +61,17 @@ export function createMcpOverleafServer(overrides: ServerOverrides = {}): McpSer
         // Both SDK signatures (with and without inputSchema) pass extra last.
         const extra = args[args.length - 1] as Parameters<ToolCallback>[0];
         extra.signal = AbortSignal.any([extra.signal, shutdown.signal]);
-        const pending = Promise.resolve().then(() => Reflect.apply(callback, undefined, args));
+        const pending = Promise.resolve().then(async () => {
+          let release;
+          try {
+            release = state.beginCacheUse();
+            return await Reflect.apply(callback, undefined, args);
+          } catch (error) {
+            return formatErrorResult(error);
+          } finally {
+            release?.();
+          }
+        });
         active.add(pending);
         try {
           return await pending;

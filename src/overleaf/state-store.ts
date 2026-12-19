@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { chmodSync, lstatSync, writeFileSync } from "node:fs";
+import { chmodSync, lstatSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync, type SQLInputValue, type SQLOutputValue } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
@@ -22,6 +22,10 @@ import type {
   SourceEntry,
   SyncBaseline,
 } from "./types.js";
+
+const CACHE_COLLECTION_INTERVAL_MS = 60 * 60 * 1000;
+const UNUSED_BLOB_TTL_MS = 24 * CACHE_COLLECTION_INTERVAL_MS;
+const UNUSED_BLOB_BUDGET = 1024 ** 3;
 
 const schema = `
   PRAGMA busy_timeout=1500;
@@ -51,11 +55,15 @@ const schema = `
     origin TEXT NOT NULL, projectId TEXT NOT NULL, pid INTEGER NOT NULL,
     owner TEXT NOT NULL UNIQUE, acquiredAt INTEGER NOT NULL, PRIMARY KEY(origin, projectId)
   ) STRICT;
+  CREATE TABLE IF NOT EXISTS cache_users (
+    owner TEXT PRIMARY KEY, pid INTEGER NOT NULL
+  ) STRICT;
   CREATE TABLE IF NOT EXISTS change_sets (
     changeSetId TEXT PRIMARY KEY, projectKey TEXT NOT NULL, direction TEXT NOT NULL,
     transport TEXT NOT NULL, planJson TEXT NOT NULL, expiresAt INTEGER NOT NULL,
     consumedAt INTEGER, publicationId TEXT
   ) STRICT;
+  CREATE INDEX IF NOT EXISTS preview_expiration ON change_sets(expiresAt) WHERE publicationId IS NULL;
   CREATE TABLE IF NOT EXISTS change_set_warnings (
     changeSetId TEXT NOT NULL REFERENCES change_sets(changeSetId) ON DELETE CASCADE,
     path TEXT NOT NULL, code TEXT NOT NULL, PRIMARY KEY(changeSetId, code, path)
@@ -252,6 +260,7 @@ export class StateStore {
   private readonly db: DatabaseSync;
   private readonly owners = new Set<string>();
   private closed = false;
+  private nextCollection = 0;
 
   constructor(private readonly config: StateConfig) {
     try {
@@ -565,9 +574,84 @@ export class StateStore {
     }
   }
 
+  // Snapshots are shared across projects. A project lock alone cannot protect
+  // a reader of a blob that another project no longer references.
+  beginCacheUse(): () => void {
+    const owner = randomUUID();
+    this.transaction(() => {
+      const now = Date.now();
+      if (now >= this.nextCollection) {
+        const users = this.all<{ owner: string; pid: number }>("SELECT owner,pid FROM cache_users");
+        for (const user of users) {
+          if (isDead(user.pid)) this.run("DELETE FROM cache_users WHERE owner=?", user.owner);
+        }
+        if (!this.one("SELECT 1 FROM cache_users LIMIT 1")) {
+          this.expirePreviews(now);
+          try {
+            this.collectBlobs(now);
+          } catch {
+            // Cache maintenance must not block access to an unrelated project.
+          }
+          this.nextCollection = now + CACHE_COLLECTION_INTERVAL_MS;
+        }
+      }
+      this.run("INSERT INTO cache_users(owner,pid) VALUES(?,?)", owner, process.pid);
+    });
+    return () => {
+      try {
+        this.run("DELETE FROM cache_users WHERE owner=?", owner);
+      } catch {
+        // Preserve the operation result. The next process can reclaim a dead owner.
+      }
+    };
+  }
+
+  private expirePreviews(now: number) {
+    this.run("DELETE FROM change_sets WHERE publicationId IS NULL AND expiresAt<=?", now);
+  }
+
+  private collectBlobs(now: number) {
+    if (!lstatSync(this.config.homeDir, { throwIfNoEntry: false })?.isDirectory()) return;
+    const dir = join(this.config.homeDir, "blobs");
+    if (!lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) return;
+    const keep = new Set(this.all<{ hash: string }>(`
+      SELECT baseBlobId AS hash FROM sync_baselines
+      UNION SELECT sha256 FROM sync_baselines
+      UNION SELECT previousHash FROM pull_intents
+      UNION SELECT json_extract(entryJson,'$.sha256') FROM pull_intents
+      UNION SELECT j.value FROM change_sets c, json_tree(c.planJson) j
+        WHERE j.type='text' AND length(j.value)=64 AND (c.expiresAt>? OR c.publicationId IN (
+          SELECT publicationId FROM publications WHERE status IN ('pending','in_flight','partial','unknown','verified_with_concurrent_changes')
+          EXCEPT SELECT publicationId FROM publication_reconciliations
+        ))
+    `, now).map(row => row.hash));
+    // Only immutable content-addressed files are eligible. Build outputs live
+    // separately. Leave temporary files, links and unexpected names untouched.
+    const candidates = [];
+    let bytes = 0;
+    for (const hash of readdirSync(dir)) {
+      if (!/^[a-f0-9]{64}$/.test(hash) || keep.has(hash)) continue;
+      const path = join(dir, hash);
+      const stat = lstatSync(path, { throwIfNoEntry: false });
+      if (!stat?.isFile() || stat.nlink !== 1) continue;
+      candidates.push({ path, size: stat.size, time: stat.mtimeMs });
+      bytes += stat.size;
+    }
+    for (const file of candidates.sort((a, b) => a.time - b.time)) {
+      if (file.time > now - UNUSED_BLOB_TTL_MS && bytes <= UNUSED_BLOB_BUDGET) break;
+      try {
+        unlinkSync(file.path);
+        bytes -= file.size;
+      } catch {
+        // A busy file can wait until the next collection.
+      }
+    }
+  }
+
   createChangeSet(
     input: Pick<ChangeSetRecord, "projectKey" | "direction" | "transport" | "planJson">,
   ): ChangeSetRecord {
+    this.expirePreviews(Date.now());
     const record = {
       changeSetId: randomUUID(),
       projectKey: input.projectKey,
