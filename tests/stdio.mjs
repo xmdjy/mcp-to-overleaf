@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -12,6 +12,11 @@ import { startOverleaf } from "./fixtures/overleaf-loopback.mjs";
 
 const bin = fileURLToPath(new URL("../dist/index.js", import.meta.url));
 const secrets = /private-test-value|test-csrf/;
+
+test("the built CLI is directly executable", () => {
+  assert.ok(readFileSync(bin, "utf8").startsWith("#!/usr/bin/env node\n"));
+  if (process.platform !== "win32") assert.equal(statSync(bin).mode & 0o777, 0o755);
+});
 
 function environment(t) {
   const home = mkdtempSync(join(tmpdir(), "mcp stdio-"));

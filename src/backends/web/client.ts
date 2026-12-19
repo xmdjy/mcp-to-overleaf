@@ -7,7 +7,7 @@ import { publicationError, type PublishInput } from "../../overleaf/publication.
 import { normalizeWebText, readBlob, storeBlob } from "../../overleaf/snapshot.js";
 import type { RemoteBuildContext, SourceEntry, StoredCredential } from "../../overleaf/types.js";
 import { assertNoCaseCollisions } from "../../utils/path-guard.js";
-import { checkEntityWrite, EntityWriter, parentPath, verifyAsset, type EntityWrite } from "./assets.js";
+import { checkEntityWrite, collectMissingParents, EntityWriter, verifyAsset, type EntityWrite } from "./assets.js";
 import { listComments, type CommentOptions } from "./comments.js";
 import { compileRemote, syncCode, type RemoteCompileOptions } from "./compile.js";
 import { listProjects } from "./projects.js";
@@ -96,6 +96,7 @@ export class WebBackend {
           remote.folderIds.some(([path, id]) => tree.folderIds.get(path) !== id)) stale();
       const expected = new Map<string, SourceEntry>();
       const folders = new Map(remote.folderIds);
+      const existing = new Set(tree.folders);
       const missing = new Set<string>();
       const additions: string[] = [];
       let candidateBytes = remote.uncompressedBytes;
@@ -142,11 +143,7 @@ export class WebBackend {
           documents.push({ priority, edit: { kind: "update_doc", path, text, sha256: hash } });
         }
         if (!previous || previous.kind === "file") {
-          let parent = parentPath(path);
-          while (parent && !tree.folders.includes(parent)) {
-            missing.add(parent);
-            parent = parentPath(parent);
-          }
+          const parent = collectMissingParents(path, existing, missing);
           if (folders.get(parent) !== tree.folderIds.get(parent) || (parent && !folders.has(parent))) stale();
         }
       }

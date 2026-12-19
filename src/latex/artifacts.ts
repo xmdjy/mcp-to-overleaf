@@ -9,6 +9,7 @@ import { readRegularFile, workspaceFile } from "../overleaf/snapshot.js";
 import type { BuildRecord, SourceSnapshot } from "../overleaf/types.js";
 import { inspectImageArgs, runContainer } from "./docker.js";
 import { compilerEnv, runProcess } from "../utils/process-runner.js";
+import { redact } from "../utils/redact.js";
 import { resolvePages, type PageOptions } from "./synctex.js";
 
 type BuildDirectory = Pick<BuildRecord, "buildId" | "buildDir">;
@@ -71,7 +72,7 @@ export function outputPdf(buildDir: string): string | undefined {
   return lstatSync(pdf, { throwIfNoEntry: false })?.size ? pdf : undefined;
 }
 
-interface ArtifactOptions extends Omit<PageOptions, "remoteContext" | "pdfPath" | "docker"> {
+interface ArtifactOptions extends Omit<PageOptions, "remoteContext" | "pdfPath" | "syncTeXPrefix"> {
   homeDir: string;
   build: BuildRecord;
   workspace?: SourceSnapshot;
@@ -177,7 +178,10 @@ export async function readArtifact(options: ArtifactOptions): Promise<{ data: Re
     if (!lstatSync(path, { throwIfNoEntry: false })) {
       throw new OverleafMcpError("CAPABILITY_UNAVAILABLE", "This build has no output.log.");
     }
-    const bytes = await readRegularFile(path, MAX_LOG_BYTES);
+    // Offsets refer to the sanitized UTF-8 stream. An arbitrary offset can
+    // otherwise start inside a credential, beyond its identifying header.
+    const raw = await readRegularFile(path, MAX_LOG_BYTES);
+    const bytes = Buffer.from(redact(raw.toString("utf8")).replaceAll("\ufffd", "?"));
     let nextOffset = Math.min(bytes.length, logOffset + Math.min(MAX_LOG_SLICE_BYTES, logLimit));
     // Keep offsets byte-based but leave incomplete characters for the next slice.
     while (nextOffset > logOffset && (bytes[nextOffset] & 0xc0) === 0x80) nextOffset--;
@@ -192,8 +196,10 @@ export async function readArtifact(options: ArtifactOptions): Promise<{ data: Re
   if (!pdfPath) throw new OverleafMcpError("CAPABILITY_UNAVAILABLE", "This build has no output.pdf.");
   if (kind === "pdf") return result({ pdfPath });
   const remoteContext = build.remoteContextJson && JSON.parse(build.remoteContextJson);
-  const lookup = await resolvePages({ ...options, pdfPath, remoteContext, docker: build.target === "docker" });
+  const lookup = await resolvePages({
+    ...options, pdfPath, remoteContext,
+    syncTeXPrefix: JSON.parse(build.summaryJson).syncTeXPrefix,
+  });
   const images = await render(options, pdfPath, lookup.pages);
   return result({ pdfPath, ...lookup, ...(images.length ? {} : { renderFallback: "pdf_path" }) }, images);
 }
-

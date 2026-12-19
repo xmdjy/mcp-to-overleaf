@@ -1,5 +1,6 @@
-import { posix } from "node:path";
-import { validateProjectRelativePath } from "../utils/path-guard.js";
+import { posix, sep } from "node:path";
+import type { Config } from "../config.js";
+import { pathsOverlap, validateAllowedPath, validateProjectRelativePath } from "../utils/path-guard.js";
 import { OverleafMcpError } from "./errors.js";
 import type { ProjectBinding, ReviewPolicy } from "./types.js";
 
@@ -37,6 +38,16 @@ export function isHardExcludedComponent(part: string): boolean {
   const lower = part.toLowerCase();
   // A displaced version left for manual recovery must never become a publish candidate.
   return hardExclusions.has(lower) || lower.startsWith(".env") || lower.startsWith(PULL_STAGING_PREFIX);
+}
+
+export function validateWorkspaceRoot(config: Pick<Config, "allowedRoots" | "homeDir">, input: string) {
+  const root = validateAllowedPath(input, config.allowedRoots);
+  // A broad allowlist must never expose private state or bypass exclusions
+  // by starting a project inside a hidden directory.
+  if (pathsOverlap(root, config.homeDir) || root.split(sep).some(isHardExcludedComponent)) {
+    throw new OverleafMcpError("POLICY_DENIED", "Choose a dedicated source directory outside private state.");
+  }
+  return root;
 }
 
 type IgnoreOptions = Partial<Pick<ProjectBinding, "roots" | "defaultRoot" | "include" | "exclude">>;

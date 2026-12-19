@@ -460,7 +460,9 @@ describe("manuscript workflow over MCP", () => {
     await credentials.set({ ...ref, profile: "default", cookie: "overleaf_session2=SECRET" });
     allowed = join(home, "allowed");
     mkdirSync(allowed);
-    const config = loadConfig({ OVERLEAF_MCP_HOME: join(home, "private"), OVERLEAF_MCP_ALLOWED_ROOTS: allowed });
+    const config = loadConfig({
+      OVERLEAF_MCP_HOME: join(home, "private"), OVERLEAF_MCP_ALLOWED_ROOTS: allowed, OVERLEAF_MCP_HEARTBEAT_MS: "1234",
+    });
     state = new StateStore(config);
     probe = vi.fn(async () => false);
     const server = createMcpOverleafServer({ config, credentials, webTransport: web, state, probeTool: probe });
@@ -640,7 +642,8 @@ describe("manuscript workflow over MCP", () => {
   });
 
   it.each(["latexmk", "docker", "tectonic", "auto"])("builds local edits with %s and retains the source evidence", async target => {
-    const { localRoot } = await pull("materialize");
+    const { localRoot, alias } = await pull("materialize");
+    if (target === "auto") state.saveBinding({ ...state.getBinding(String(alias))!, compileTarget: "latexmk" });
     const edit = "% !TeX program = xelatex\n\\section{Revise}";
     writeFileSync(join(String(localRoot), "main.tex"), edit);
     probe.mockImplementation(async (tool: string) => tool === "latexmk");
@@ -648,7 +651,7 @@ describe("manuscript workflow over MCP", () => {
     const requests = web.requests.length;
     vi.spyOn(processRunner, "runProcess").mockImplementation(async (tool, args, options) => {
       const ok = { code: 0, stdout: "v1", stderr: "" };
-      if (args.includes("--version") || args.includes("-v") && tool === "latexmk" || args[0] === "image") return ok;
+      if (args.includes("--version") || args.includes("-v") && tool === "latexmk" || ["image", "info"].includes(args[0])) return ok;
       executions.push(tool);
       const source = tool === "docker" ? args.find(a => a.endsWith(":/src:ro"))!.slice(0, -8) : options!.cwd!;
       expect(readFileSync(join(source, "main.tex"), "utf8")).toBe(edit);
@@ -675,23 +678,49 @@ describe("manuscript workflow over MCP", () => {
     expect(await artifact()).toMatchObject({ stale: true });
   });
 
-  it("skips an unavailable preferred Docker image before starting an automatic build", async () => {
+  it("falls back from Docker to Web without invoking native tools for a synced workspace", async () => {
     const { alias } = await pull("materialize");
     state.saveBinding({ ...state.getBinding(String(alias))!, compileTarget: "docker" });
     probe.mockImplementation(async (tool: string) => tool === "docker" || tool === "latexmk");
-    vi.spyOn(processRunner, "runProcess").mockImplementation(async (tool, args) => {
-      const ok = { code: 0, stdout: "", stderr: "" };
-      if (tool === "docker") {
-        expect(args[0]).toBe("image");
-        return { ...ok, code: 1 };
-      }
-      if (args.includes("--version")) return ok;
-      const out = args.find(a => a.startsWith("-outdir="))!.slice(8);
-      writeFileSync(join(out, "main.pdf"), "%PDF-1.5");
-      return ok;
-    });
-    expect(await call("build", { target: "auto" })).toMatchObject({ target: "latexmk", status: "success" });
+    const run = vi.spyOn(processRunner, "runProcess").mockResolvedValue({ code: 1, stdout: "", stderr: "" });
+    expect(await call("build", { target: "auto" })).toMatchObject({ target: "remote", status: "success" });
     expect(await call("build", { target: "docker" })).toMatchObject({ error: { code: "COMPILER_NOT_FOUND" } });
+    expect(run.mock.calls.map(([tool, args]) => [tool, args[0]])).toEqual([["docker", "image"], ["docker", "image"]]);
+  });
+
+  it("prefers Web to host compilers for an unbound project and protects subsequent local edits", async () => {
+    probe.mockImplementation(async (tool: string) => tool === "latexmk" || tool === "tectonic");
+    const run = vi.spyOn(processRunner, "runProcess").mockRejectedValue(new Error("unexpected local command"));
+    expect(await call("build", { target: "auto" })).toMatchObject({ target: "remote", status: "success" });
+    const { localRoot } = await pull("materialize");
+    writeFileSync(join(String(localRoot), "main.tex"), "unpublished");
+    expect(await call("build", {})).toMatchObject({ error: { code: "LOCAL_DIVERGED" } });
+    expect(run).not.toHaveBeenCalled();
+  });
+
+  it.each(["success", "CANCELLED", "COMPILER_NOT_FOUND"] as const)("sends configured build heartbeats and clears the timer on %s", async outcome => {
+    await pull("materialize");
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    try {
+      const progress = vi.fn();
+      const beats = () => progress.mock.calls.filter(([event]) => event.message === "Still compiling with latexmk");
+      vi.spyOn(processRunner, "runProcess").mockImplementation(async (_, args) => {
+        await vi.advanceTimersByTimeAsync(1233);
+        expect(beats()).toHaveLength(0);
+        await vi.advanceTimersByTimeAsync(1235);
+        if (outcome !== "success") throw new OverleafMcpError(outcome, "Build stopped.");
+        writeFileSync(join(args.find(arg => arg.startsWith("-outdir="))!.slice(8), "main.pdf"), "%PDF-1.5");
+        return { code: 0, stdout: "", stderr: "" };
+      });
+      const result = await call("build", { target: "latexmk" }, progress);
+      expect(result).toMatchObject(outcome === "success" ? { status: outcome } : { error: { code: outcome } });
+      expect(beats()).toHaveLength(2);
+      const steps = progress.mock.calls.map(([event]) => event.progress);
+      expect(steps.every((step, i) => !i || step > steps[i - 1])).toBe(true);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("honors a configured remote compiler before local auto probes", async () => {
@@ -828,6 +857,169 @@ describe("manuscript workflow over MCP", () => {
     expect(await pull("apply", { changeSetId: resolved.changeSetId })).toMatchObject({ reconciled: [expect.any(String)] });
     expect(state.recoveryOperations(origin + "/project/" + projectId)).toHaveLength(0);
     expect(web.otRequests).toEqual(["d1"]);
+  });
+
+  it("preserves literal manuscript text across remote, local, analysis and review views", async () => {
+    const title = "token=parameter and password: entropy";
+    const key = "fig:token:loss";
+    web.main = "\\documentclass{article}\n\\section{" + title + "}\n\\ref{" + key + "}\n" + title;
+    web.threads = { first: { messages: [{ content: title, user: { name: "token=PRIVATE" } }] } };
+    web.historyOt = true;
+    const source = () => call("inspect", { view: "source", path: "main.tex" });
+    expect(await source()).toMatchObject({ backend: "web", text: web.main });
+    await pull("materialize");
+    expect(await source()).toMatchObject({ backend: "local", text: web.main });
+    expect(await call("inspect", { view: "outline" })).toMatchObject({ sections: [{ title }] });
+    expect(await call("inspect", { view: "references" })).toMatchObject({ references: [{ key }] });
+    expect(await call("inspect", { view: "checks" })).toMatchObject({
+      checks: expect.arrayContaining([expect.objectContaining({ key, code: "UNDEFINED_REFERENCE" })]),
+    });
+    expect(await call("inspect", { view: "comments", includeContext: true })).toMatchObject({
+      threads: [{ context: title, messages: [{ content: title, user: { name: "token=[REDACTED]" } }] }],
+    });
+  });
+
+  it("paginates sanitized logs even when a slice starts inside a secret", async () => {
+    web.log = "é\nAuthorization: Bearer PRIVATE-CREDENTIAL\ntoken=12345678901234567890\nEnd.";
+    const { buildId } = await call("build", { target: "remote" });
+    const log = (logOffset: number) => call("artifact", { buildId, kind: "log", logOffset, logLimit: 6 });
+    const sanitized = "é\nAuthorization: [REDACTED]\ntoken=[REDACTED]\nEnd.";
+    let output = "", offset = 0;
+    do {
+      const slice = await log(offset);
+      expect(slice.totalBytes).toBe(Buffer.byteLength(sanitized));
+      expect(slice.nextOffset).toBeGreaterThan(offset);
+      output += slice.log;
+      offset = Number(slice.nextOffset);
+    } while (offset < Buffer.byteLength(sanitized));
+    expect(output).toBe(sanitized);
+    expect((await log(Buffer.byteLength("é\nAuthorization: Bearer "))).log).not.toContain("PRIVAT");
+  });
+
+  it("pins the exact file for a Web publish and shows only that edit in Markdown", async () => {
+    const { localRoot } = await pull("materialize");
+    const text = "token=parameter \\ref{fig:token:loss}";
+    writeFileSync(join(String(localRoot), "main.tex"), text);
+    writeFileSync(join(String(localRoot), "second.tex"), "other edit");
+    writeFileSync(join(String(localRoot), "main.tex.bak"), "unrelated asset");
+    const result = CallToolResultSchema.parse(await client.callTool({
+      name: "overleaf_inspect", arguments: { project: projectId, view: "diff", path: "main.tex" },
+    }));
+    const diff = result.structuredContent!;
+    expect(diff).toMatchObject({
+      scope: "main.tex", changes: [{ path: "main.tex", action: "modify", status: "outgoing",
+        remoteSize: 5, localSize: Buffer.byteLength(text) }], reviewPaths: ["main.tex"],
+    });
+    const markdown = result.content[0].text as string;
+    expect(markdown).toContain("outgoing modify  local " + Buffer.byteLength(text) + " B  remote 5 B  main.tex");
+    expect(markdown).toContain("--- remote/main.tex\n+++ local/main.tex\n@@ -1,1 +1,1 @@\n-hello");
+    expect(markdown).toContain("+" + text);
+    expect(JSON.stringify(result)).not.toMatch(/second\.tex|other edit|main\.tex\.bak/);
+    const plan = state.getChangeSet(String(diff.changeSetId))!.planJson;
+    expect(JSON.parse(plan)).toMatchObject({ scope: "main.tex", changes: [{ path: "main.tex" }] });
+    expect(plan).not.toContain("parameter");
+    expect(await call("publish", { changeSetId: diff.changeSetId })).toMatchObject({
+      status: "verified", operations: [{ path: "main.tex" }],
+    });
+    expect(web.main).toBe(text);
+    expect(web.second).toBe("world");
+    expect(web.otRequests).toEqual(["d1"]);
+  });
+
+  it("previews the parent folders required by a single new Web file and excludes its sibling", async () => {
+    const { localRoot } = await pull("materialize");
+    const path = "notes/sub/new.tex";
+    mkdirSync(join(String(localRoot), "notes/sub"), { recursive: true });
+    writeFileSync(join(String(localRoot), path), "hello");
+    writeFileSync(join(String(localRoot), "notes/sub/other.tex"), "unreviewed");
+    const result = CallToolResultSchema.parse(await client.callTool({
+      name: "overleaf_inspect", arguments: { project: projectId, view: "diff", path },
+    }));
+    const { changeSetId, foldersToCreate } = result.structuredContent!;
+    expect(foldersToCreate).toEqual(["notes", "notes/sub"]);
+    expect(JSON.parse(state.getChangeSet(String(changeSetId))!.planJson).foldersToCreate).toEqual(foldersToCreate);
+    expect(result.content[0].text).toContain("outgoing create_folder  local directory  remote absent  notes/sub");
+    expect(result.content[0].text).not.toContain("other.tex");
+    expect(await call("publish", { changeSetId })).toMatchObject({
+      status: "verified", operations: [
+        { path: "notes", kind: "create_folder" }, { path: "notes/sub", kind: "create_folder" },
+        { path, kind: "create_doc" }, { path, kind: "update_doc" },
+      ],
+    });
+  });
+
+  it("keeps distant edits in separate diff hunks with correct ranges and safe Markdown fences", async () => {
+    const middle = ["a", "b", "c", "hidden context", "d", "e", "```"].join("\n");
+    web.main = "start\n" + middle + "\nend\n";
+    const { localRoot } = await pull("materialize");
+    writeFileSync(join(String(localRoot), "main.tex"), "first\nsecond\n" + middle + "\nlast\n");
+    const result = CallToolResultSchema.parse(await client.callTool({
+      name: "overleaf_inspect", arguments: { project: projectId, view: "diff", path: "main.tex" },
+    }));
+    const markdown = result.content[0].text as string;
+    expect(markdown).toContain("````diff\n");
+    expect(markdown).toContain("@@ -1,4 +1,5 @@\n-start\n+first\n+second\n a\n b\n c\n");
+    expect(markdown).toContain("@@ -6,4 +7,4 @@\n d\n e\n ```\n-end\n+last\n");
+    expect(markdown).not.toContain("hidden context");
+  });
+
+  it("lists all paths despite bounded hunks and refuses filters that could hide authorized edits", async () => {
+    const { localRoot } = await pull("materialize");
+    writeFileSync(join(String(localRoot), "main.tex"), "x".repeat(50000));
+    writeFileSync(join(String(localRoot), "second.tex"), "changed");
+    writeFileSync(join(String(localRoot), "figures/image.pdf"), Buffer.from([0, 1, 2]));
+    const result = CallToolResultSchema.parse(await client.callTool({
+      name: "overleaf_inspect", arguments: { project: projectId, view: "diff" },
+    }));
+    const markdown = result.content[0].text as string;
+    expect(markdown).toContain("[diff truncated]");
+    expect(markdown.length).toBeLessThan(5000);
+    for (const path of ["figures/image.pdf", "main.tex", "second.tex"]) expect(markdown).toContain(path);
+    expect(markdown).toContain("local 3 B  remote 10 B  figures/image.pdf");
+    expect(markdown).toContain("+changed");
+    for (const filter of [{ limit: 1 }, { depth: 1 }, { query: "main" }, { startLine: 2 }]) {
+      expect(await call("inspect", { view: "diff", ...filter })).toMatchObject({ error: { code: "INVALID_ARGS" } });
+    }
+    expect(await call("inspect", { view: "diff", path: "../paper" })).toMatchObject({ error: { code: "INVALID_PATH" } });
+  });
+
+  it("applies a scoped pull without changing other files, baselines or pending recovery", async () => {
+    const { localRoot } = await pull("materialize");
+    const key = origin + "/project/" + projectId;
+    const prior = state.getBaseline(key, "second.tex");
+    const diff = await call("inspect", { view: "diff" });
+    const { publicationId } = state.createPublication(String(diff.changeSetId), [{ path: "second.tex", kind: "update_doc" }]);
+    state.updatePublicationOp(publicationId, 0, "in_flight");
+    web.main = "new text";
+    web.second = "other incoming";
+    const result = CallToolResultSchema.parse(await client.callTool({
+      name: "overleaf_inspect", arguments: { project: projectId, view: "diff", direction: "pull", path: "main.tex" },
+    }));
+    expect(result.content[0].text).toContain("--- local/main.tex\n+++ remote/main.tex");
+    expect(result.content[0].text).toContain("+new text");
+    expect(await pull("apply", { changeSetId: result.structuredContent!.changeSetId })).toMatchObject({
+      applied: ["main.tex"], skipped: [], reconciled: [],
+    });
+    expect(readFileSync(join(String(localRoot), "main.tex"), "utf8")).toBe(web.main);
+    expect(readFileSync(join(String(localRoot), "second.tex"), "utf8")).toBe("world");
+    expect(state.getBaseline(key, "second.tex")).toEqual(prior);
+    expect(state.recoveryOperations(key)).toMatchObject([{ publicationId }]);
+  });
+
+  it("rechecks ownership after creating a previously missing bound directory", async () => {
+    const localRoot = join(realpathSync.native(allowed), "future");
+    state.saveBinding({
+      alias: "future", workspaceId: "future", origin, projectId, localRoot,
+      syncBackend: "web", profile: "default", reviewPolicy: "warn", roots: [], include: [], exclude: [],
+    });
+    const check = state.assertWorkspaceAvailable.bind(state);
+    vi.spyOn(state, "assertWorkspaceAvailable").mockImplementation(binding => {
+      if (existsSync(localRoot)) throw new OverleafMcpError("WORKSPACE_BUSY", "Directory alias detected.");
+      check(binding);
+    });
+    expect(await pull("materialize")).toMatchObject({ error: { code: "WORKSPACE_BUSY" } });
+    expect(existsSync(localRoot)).toBe(true);
+    expect(existsSync(join(localRoot, "main.tex"))).toBe(false);
   });
 
   it("binds by canonical ID, reads local source and returns read-only comment data", async () => {

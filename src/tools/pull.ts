@@ -1,6 +1,7 @@
 import { mkdir } from "node:fs/promises";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { MAX_HTTP_JSON_BYTES } from "../config.js";
 import { ensureWorkspace } from "../backends/local/workspace.js";
 import { publicationWarnings, warningNotice } from "../overleaf/publication.js";
 import { OverleafMcpError } from "../overleaf/errors.js";
@@ -9,27 +10,28 @@ import { projectKey } from "../overleaf/project-resolver.js";
 import { applyIncoming } from "../overleaf/reconcile.js";
 import { sha256 } from "../overleaf/snapshot.js";
 import type { ProjectBinding, SyncBackend } from "../overleaf/types.js";
+import { validateProjectRelativePath } from "../utils/path-guard.js";
+import { changeAction, diffMarkdown, inScope, scopedComparison, type ScopedComparison } from "./diff.js";
 import { bindingFor, compareSync, localPath, projectFor, type Project } from "./project.js";
 import { actionAnnotations, buildProgressHandler, formatErrorResult, formatSuccessResult, type ToolRuntimeDeps } from "./shared.js";
 
-type Comparison = Awaited<ReturnType<typeof compareSync>>;
-
-function describeChanges({ changes, info, local, remote, recovery }: Comparison) {
+function describeChanges({ changes, info, local, remote, recovery, scope, foldersToCreate }: ScopedComparison) {
   const differences = changes.filter(c => c.status !== "converged").map(c => ({
     path: c.path, status: c.status, kind: (c.remote ?? c.local ?? c.base)?.kind,
     baseHash: c.base?.sha256, remoteHash: c.remote?.sha256,
     localHash: remote.backend === "web" && (c.remote ?? c.base ?? c.local)?.kind === "doc"
       ? c.local?.webTextSha256 ?? c.local?.sha256 : c.local?.sha256,
     docId: c.remote?.docId, docVersion: c.remote?.docVersion, fileId: c.remote?.fileId,
-    action: !c.local || !c.remote ? (c.base ? "delete" : "add") : "modify",
+    action: changeAction(c), localSize: c.local?.size, remoteSize: c.remote?.size,
   }));
   return {
-    backend: remote.backend, localRoot: info.localRoot, root: remote.root,
+    scope, backend: remote.backend, localRoot: info.localRoot, root: remote.root,
     snapshotId: remote.snapshotId, localSnapshotId: local.snapshotId,
     ...("gitCommit" in remote
       ? { gitCommit: remote.gitCommit, branch: remote.branch }
       : { historyVersion: remote.historyVersion }),
     ...(recovery.length && { recovery }),
+    ...(foldersToCreate.length && { foldersToCreate }),
     changes: differences,
     conflicts: differences.filter(c => c.status === "conflict" || c.status === "first_association_conflict")
       .map(c => ({ ...c })),
@@ -38,11 +40,13 @@ function describeChanges({ changes, info, local, remote, recovery }: Comparison)
 
 // Persist only deterministic metadata. Include converged paths, entity IDs and the destination
 // so neither a rebind nor a remote replacement with identical bytes can reuse an old preview.
-export function planJson(comparison: Comparison) {
+export function planJson(comparison: ScopedComparison) {
   const { info, local, remote, recovery } = comparison;
   const revision = "gitCommit" in remote ? [remote.gitCommit, remote.branch]
     : [remote.compiler, remote.historyVersion, remote.rootDoc_id, remote.folderIds];
   return JSON.stringify({
+    scope: comparison.scope ?? null,
+    foldersToCreate: comparison.foldersToCreate,
     targetDir: info.policy.localRoot,
     profile: info.policy.profile,
     workspaceHash: sha256(JSON.stringify([info.localRoot, info.policy.workspaceId, info.policy.profile, info.policy.syncBackend,
@@ -54,7 +58,7 @@ export function planJson(comparison: Comparison) {
   });
 }
 
-function reviewStatus(project: ProjectBinding, comparison: Comparison, direction: "pull" | "publish") {
+function reviewStatus(project: ProjectBinding, comparison: ScopedComparison, direction: "pull" | "publish") {
   const policy = project.reviewPolicy;
   if (comparison.transport === "git") {
     return { policy, atRisk: direction === "publish", coverage: "unsupported", paths: [], unknown: [] };
@@ -76,11 +80,14 @@ function reviewStatus(project: ProjectBinding, comparison: Comparison, direction
 export async function previewChanges(
   deps: ToolRuntimeDeps, project: Project, direction: "pull" | "publish",
   signal: AbortSignal, options: {
-    profile?: string; targetDir?: string; syncBackend?: SyncBackend;
+    profile?: string; targetDir?: string; syncBackend?: SyncBackend; path?: string;
   } = {},
 ) {
+  const scope = options.path && validateProjectRelativePath(options.path.replace(/[\\/]$/, ""));
   const binding = bindingFor(deps, project, options.profile, options.targetDir, options.syncBackend);
-  const comparison = await compareSync(deps, binding, signal, direction === "pull" ? "pull" : "preview", true);
+  const comparison = scopedComparison(
+    await compareSync(deps, binding, signal, direction === "pull" ? "pull" : "preview", true), direction, scope);
+  const markdown = await diffMarkdown(deps.config.homeDir, comparison, direction, signal);
   const reviewMetadata = reviewStatus(binding, comparison, direction);
   const transport = direction === "pull" ? binding.syncBackend : comparison.transport;
   const { changeSetId, expiresAt } = deps.state.createChangeSet({
@@ -98,11 +105,15 @@ export async function previewChanges(
   }
   const risks = publicationWarnings(deps.state, changeSetId, transport === "git" && direction === "publish");
   const data = { ...describeChanges(comparison), pullRecovery: project.pullRecovery,
-    direction, transport, reviewMetadata, changeSetId, expiresAt, ...risks };
-  return formatSuccessResult(
+    direction, transport, reviewMetadata, changeSetId, expiresAt, ...risks, untrusted: true };
+  const result = formatSuccessResult(
     `**${direction} preview** · ${data.changes.length} changes, ${data.conflicts.length} conflicts. Change set \`${changeSetId}\`.${warningNotice(risks)}`,
-    data,
+    data, { markdown },
   );
+  if (Buffer.byteLength(JSON.stringify(result)) > MAX_HTTP_JSON_BYTES) {
+    throw new OverleafMcpError("OUTPUT_LIMIT_EXCEEDED", "The complete preview is too large. Select a narrower path.");
+  }
+  return result;
 }
 
 const pullSchema = z.object({
@@ -143,10 +154,13 @@ async function pull(deps: ToolRuntimeDeps, project: Project, args: z.infer<typeo
   const saved = plan ? JSON.parse(plan.planJson) : undefined;
   const binding = bindingFor(deps, project, profile ?? saved?.profile, targetDir ?? saved?.targetDir,
     plan?.transport ?? args.syncBackend);
-  const comparison = await compareSync(deps, binding, signal, "pull");
+  const comparison = scopedComparison(await compareSync(deps, binding, signal, "pull"), "pull", saved?.scope ?? undefined);
   const { info, remote, changes } = comparison;
   if (plan && plan.planJson !== planJson(comparison)) {
     throw new OverleafMcpError("STALE_BASE", "Workspace or remote source changed. Preview the pull again.");
+  }
+  if (comparison.scope && !changes.length) {
+    throw new OverleafMcpError("INVALID_ARGS", "The preview path does not match any managed files.");
   }
   const ignore = createIgnoreMatcher(info.policy);
   if (comparison.recovery.some(op => ignore(op.kind === "create_folder" ? op.path + "/" : op.path))) {
@@ -171,10 +185,11 @@ async function pull(deps: ToolRuntimeDeps, project: Project, args: z.infer<typeo
   if (plan) deps.state.consumeChangeSet(plan.changeSetId);
   if (binding.localRoot) {
     await mkdir(info.localRoot, { recursive: true, mode: 0o700 });
-    localPath(deps, binding);
   } else {
     await ensureWorkspace(deps.config.homeDir, binding.workspaceId);
   }
+  localPath(deps, binding);
+  deps.state.assertWorkspaceAvailable(binding);
   if (!project.binding || binding.localRoot !== project.binding.localRoot || binding.syncBackend !== project.binding.syncBackend) {
     deps.state.saveBinding(binding, { createOnly: !project.binding });
   }
@@ -184,7 +199,9 @@ async function pull(deps: ToolRuntimeDeps, project: Project, args: z.infer<typeo
   });
   // Applied paths already committed independently, even across an interruption.
   const verified = changes.filter(c => c.status === "converged");
-  const reconciled = !result.cancelled && !result.failed.length && !description.conflicts.length
+  // Recovery is recorded for a whole publication, never a subset of its operations.
+  const covered = comparison.recovery.every(op => inScope(op.path, comparison.scope));
+  const reconciled = covered && !result.cancelled && !result.failed.length && !description.conflicts.length
     ? [...new Set(comparison.recovery.map(op => op.publicationId))] : [];
   const data = { ...description, ...result, pullRecovery: project.pullRecovery, workspaceId: binding.workspaceId, alias: binding.alias, reconciled };
   try {

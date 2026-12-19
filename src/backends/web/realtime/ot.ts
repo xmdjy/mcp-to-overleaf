@@ -1,3 +1,4 @@
+import { matchingRuns } from "../../../utils/diff.js";
 import { MAX_OT_DOC_BYTES } from "../../../config.js";
 import { OverleafMcpError } from "../../../overleaf/errors.js";
 import { normalizeWebText } from "../../../overleaf/snapshot.js";
@@ -97,41 +98,6 @@ export function applyOtLocally(before: string, operation: OtOperation): string {
   const result = prefix + source.slice(cursor);
   checkText(result);
   return result;
-}
-
-interface Match {
-  x: number;
-  y: number;
-  length: number;
-  previous?: Match;
-}
-
-// Bounded Myers search. A frontier entry keeps only the matching runs on
-// its path. Count comparisons across both passes, including repeated lines.
-function matchingRuns(a: string[], b: string[], budget: { remaining: number }) {
-  const frontier = new Map<number, { x: number; last?: Match }>();
-  frontier.set(1, { x: 0 });
-  for (let distance = 0; distance <= 1024; distance++) {
-    for (let k = -distance; k <= distance; k += 2) {
-      if (--budget.remaining < 0) return;
-      const left = frontier.get(k - 1), down = frontier.get(k + 1);
-      const insert = !left || (down && left.x < down.x);
-      const path = insert ? down! : left;
-      const x = path.x + (insert ? 0 : 1), y = x - k;
-      let length = 0;
-      while (x + length < a.length && y + length < b.length && a[x + length] === b[y + length]) {
-        if (--budget.remaining < 0) return;
-        length++;
-      }
-      const last = length ? { x, y, length, previous: path.last } : path.last;
-      if (x + length === a.length && y + length === b.length) {
-        const runs: Match[] = [];
-        for (let run = last; run; run = run.previous) runs.push(run);
-        return runs.reverse();
-      }
-      frontier.set(k, { x: x + length, last });
-    }
-  }
 }
 
 function tooComplex(): never {

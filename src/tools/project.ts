@@ -1,16 +1,14 @@
-import { realpathSync, statSync } from "node:fs";
-import { sep } from "node:path";
+import { statSync } from "node:fs";
 import { GitBackend } from "../backends/git/sync.js";
 import { workspacePath } from "../backends/local/workspace.js";
 import { WebBackend } from "../backends/web/client.js";
-import { selectOrigin } from "../overleaf/discovery.js";
+import { needsDefaultOrigin, selectOrigin } from "../overleaf/discovery.js";
 import { OverleafMcpError } from "../overleaf/errors.js";
-import { createIgnoreMatcher, isHardExcludedComponent } from "../overleaf/policy.js";
+import { createIgnoreMatcher, validateWorkspaceRoot } from "../overleaf/policy.js";
 import { projectKey, resolveProject } from "../overleaf/project-resolver.js";
 import { reconcile, recoverPull } from "../overleaf/reconcile.js";
 import { createSnapshot, scanWorkspace, sha256 } from "../overleaf/snapshot.js";
 import type { ProjectBinding, ProjectIdentity, SourceSnapshot, SyncBackend } from "../overleaf/types.js";
-import { isPathWithin, validateAllowedPath } from "../utils/path-guard.js";
 import type { ToolRuntimeDeps } from "./shared.js";
 
 export type Project = ProjectIdentity & {
@@ -23,10 +21,8 @@ export async function projectFor(
 ): Promise<Project> {
   const bindings = deps.state.listBindings();
   let config = deps.config;
-  if (/^[a-f\d]{24}$/i.test(input) && !bindings.some(b => b.projectId === input.toLowerCase())) {
-    const profiles = await deps.credentials.list();
-    const baseUrl = selectOrigin(config, backend ? profiles.filter(p => p.mode === backend) : profiles,
-      profile ?? config.defaultProfile);
+  if (needsDefaultOrigin(input, bindings)) {
+    const baseUrl = selectOrigin(config, await deps.credentials.list(), profile ?? config.defaultProfile, undefined, backend);
     config = { ...config, baseUrl };
   }
   return recoverProject(deps, resolveProject(input, config, bindings));
@@ -70,20 +66,9 @@ export async function webFor(deps: ToolRuntimeDeps, project: Project, profile?: 
   return new WebBackend(deps.webTransport, credential, deps.config);
 }
 
-function externalPath(deps: ToolRuntimeDeps, path: string) {
-  const root = validateAllowedPath(path, deps.config.allowedRoots);
-  const home = realpathSync(deps.config.homeDir);
-  // A caller may have allowlisted an entire repository or home directory.
-  // Never let a new project root bypass policy by starting inside .git or private state.
-  if (isPathWithin(root, home) || isPathWithin(home, root) || root.split(sep).some(isHardExcludedComponent)) {
-    throw new OverleafMcpError("POLICY_DENIED", "Choose a dedicated source directory outside private state.");
-  }
-  return root;
-}
-
 export function localPath(deps: ToolRuntimeDeps, binding: ProjectBinding): string {
   if (!binding.localRoot) return workspacePath(deps.config.homeDir, binding.workspaceId);
-  const path = externalPath(deps, binding.localRoot);
+  const path = validateWorkspaceRoot(deps.config, binding.localRoot);
   if (path !== binding.localRoot) {
     throw new OverleafMcpError("INVALID_PATH", "The bound source directory has moved.");
   }
@@ -101,7 +86,7 @@ export function bindingFor(
   if (binding && profile && profile !== binding.profile) {
     throw new OverleafMcpError("POLICY_DENIED", "Use the bound profile.");
   }
-  const target = targetDir ? externalPath(deps, targetDir) : undefined;
+  const target = targetDir ? validateWorkspaceRoot(deps.config, targetDir) : undefined;
   if (binding) {
     if (!target || target === binding.localRoot) return { ...binding, syncBackend };
     // A CLI alias can exist before the user chooses its first local directory.

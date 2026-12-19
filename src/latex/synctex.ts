@@ -17,7 +17,7 @@ export interface SourceLocation {
 
 export interface PageOptions {
   pdfPath: string;
-  docker?: boolean;
+  syncTeXPrefix?: string;
   locate?: SourceLocation;
   pages?: number[];
   maxPages?: number;
@@ -41,35 +41,39 @@ function inflateIndex(gzip: Buffer): Buffer | undefined {
   }
 }
 
-export function parseSyncTeX(gzip: Buffer, locate: SourceLocation): number[] {
-  const index = inflateIndex(gzip);
-  return index ? lookupIndex(index, locate) : [];
+export function parseSyncTeX(gzip: Buffer, locate: SourceLocation, syncTeXPrefix?: string): number[] {
+  const text = inflateIndex(gzip)?.toString("utf8");
+  if (!text) return [];
+  return lookupIndex(text, matchingTags(text, validateProjectRelativePath(locate.file), syncTeXPrefix), locate.line);
+}
+
+// Only remove a known staging root. An arbitrary absolute suffix, even a
+// unique one, cannot establish which logical project file was compiled.
+function matchingTags(text: string, file: string, syncTeXPrefix?: string) {
+  const prefixes = ["/compile/", "/src/"];
+  if (syncTeXPrefix) prefixes.unshift(posix.normalize(syncTeXPrefix.replaceAll("\\", "/") + "/"));
+  const tags = new Set<string>();
+  const seen = new Set<string>();
+  for (const [, tag, raw] of text.matchAll(/^Input:(\d+):(.+)$/gm)) {
+    // A duplicate tag makes both the page coordinates and the CLI rewrite ambiguous.
+    if (seen.has(tag)) return new Set<string>();
+    seen.add(tag);
+    const path = posix.normalize(raw.replaceAll("\\", "/"));
+    const prefix = prefixes.find(root => path.startsWith(root));
+    if ((prefix ? path.slice(prefix.length) : path) === file) tags.add(tag);
+  }
+  return tags;
 }
 
 // SyncTeX maps source tags to inputs and encloses each sheet in {n ... }n.
-// Match full path components so that unrelated files sharing a basename
-// never silently direct the reader to a page in the other chapter.
-function lookupIndex(index: Buffer, locate: SourceLocation): number[] {
-  const file = validateProjectRelativePath(locate.file);
-  const text = index.toString("utf8");
-  const tags = new Set<string>();
-  let matchedPath: string | undefined;
-  for (const [, tag, raw] of text.matchAll(/^Input:(\d+):(.+)$/gm)) {
-    const path = posix.normalize(raw.replaceAll("\\", "/"));
-    if (path !== file && !(posix.isAbsolute(path) || /^[A-Za-z]:\//.test(path))) continue;
-    if (path !== file && !path.endsWith("/" + file)) continue;
-    if (matchedPath && matchedPath !== path) return [];
-    matchedPath = path;
-    tags.add(tag);
-  }
+function lookupIndex(text: string, tags: Set<string>, targetLine: number): number[] {
   if (!tags.size) return [];
-
   const pages = new Set<number>();
   let page = 0;
   for (const [, sheet, end, tag, line] of text.matchAll(/^(\{\d+)|^(\})|^[[(hvxkg$!r](\d+),(\d+)[,:]/gm)) {
     if (sheet) page = Number(sheet.slice(1));
     else if (end) page = 0;
-    else if (positive(page) && tags.has(tag) && Number(line) === locate.line) pages.add(page);
+    else if (positive(page) && tags.has(tag) && Number(line) === targetLine) pages.add(page);
   }
   return [...pages];
 }
@@ -109,23 +113,21 @@ export async function resolvePages(options: PageOptions) {
     const cwd = dirname(pdfPath);
     const read = (name: string) => readRegularFile(join(cwd, name), MAX_ASSET_BYTES).catch(() => undefined);
     const gzip = await read("output.synctex.gz");
-    let index = gzip ? inflateIndex(gzip) : await read("output.synctex");
-    if (index && options.docker) {
-      // Rewrite only Input records in the disposable CLI copy, never the
-      // retained index. Use the same logical paths for the JS fallback.
-      const logical = index.toString("utf8").replace(/^(Input:\d+:)\/src\/(.+)$/gm,
-        (_, tag, path) => tag + posix.normalize(path));
-      index = Buffer.from(logical);
-    }
+    const index = (gzip ? inflateIndex(gzip) : await read("output.synctex"))?.toString("utf8");
     checkCancellation(signal);
-    if (tools?.synctex && index?.subarray(0, 16).toString().startsWith("SyncTeX Version:")) {
+    const tags = matchingTags(index ?? "", file, options.syncTeXPrefix ?? join(cwd, "src"));
+    if (tools?.synctex && tags.size && index?.startsWith("SyncTeX Version:")) {
       // Give the CLI only the already-bounded plain index. It may otherwise
       // select (or remove) a sibling .gz file independently of our checks.
       const temp = await mkdtemp(join(cwd, "synctex-"));
       try {
         const copy = join(temp, "output.pdf");
         await copyFile(pdfPath, copy, constants.COPYFILE_FICLONE);
-        await writeFile(join(temp, "output.synctex"), index, { mode: 0o600, flag: "wx" });
+        // Prevent the CLI's own suffix matching from finding a different
+        // chapter. Keep all tags and coordinates in this disposable copy.
+        const logical = index.replace(/^Input:(\d+):.+$/gm, (_, tag) =>
+          "Input:" + tag + ":" + (tags.has(tag) ? file : "."));
+        await writeFile(join(temp, "output.synctex"), logical, { mode: 0o600, flag: "wx" });
         const args = ["view", "-i", [line, column, file].join(":"), "-o", copy];
         const output = await (options.runProcess ?? runProcess)("synctex", args, {
           cwd: temp, env: compilerEnv(),
@@ -143,10 +145,9 @@ export async function resolvePages(options: PageOptions) {
       }
     }
     if (index) {
-      const hits = result(lookupIndex(index, locate), gzip ? "synctex.gz" : "synctex");
+      const hits = result(lookupIndex(index, tags, line), gzip ? "synctex.gz" : "synctex");
       if (hits.pages.length) return hits;
     }
   }
   return result(pages, pages.length ? "explicit" : "pdf_path");
 }
-

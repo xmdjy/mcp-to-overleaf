@@ -142,8 +142,9 @@ export async function runAuth(args: string[], config: Config, overrides: AuthOpt
     if (!raw || /[\s\0]/.test(raw)) usage();
     credential.token = raw;
   }
-  await store.set(credential);
+  await store.set(credential, { cookieName: values["cookie-name"] });
   const saved = (await store.list()).find(p => p.mode === mode && p.profile === profile && p.origin === origin);
-  const backend = saved?.storageBackend === "file" ? "unencrypted local file (0600)" : saved?.storageBackend;
+  const file = process.platform === "win32" ? "unencrypted local file (private Windows ACL)" : "unencrypted local file (0600)";
+  const backend = saved?.storageBackend === "file" ? file : saved?.storageBackend;
   write("Saved " + mode + " credentials for " + profile + " at " + origin + " in " + backend + ".");
 }

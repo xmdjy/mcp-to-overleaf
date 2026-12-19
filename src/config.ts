@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { realpathSync, statSync } from "node:fs";
 import { OverleafMcpError } from "./overleaf/errors.js";
 import { normalizeOrigin, validateProfile } from "./overleaf/identity.js";
+import { projectKey } from "./overleaf/project-resolver.js";
 import { readProfiles } from "./overleaf/profiles.js";
 
 export { normalizeOrigin, validateProfile };
@@ -57,13 +58,19 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
     env.OVERLEAF_MCP_ALLOWED_ROOTS?.split(delimiter).map(path => {
       if (!path.trim()) invalid("ALLOWED_ROOTS");
       try {
-        const dir = realpathSync(path);
+        const dir = realpathSync.native(path);
         if (statSync(dir).isDirectory()) return dir;
       } catch {
         /* report the setting without exposing filesystem details */
       }
       return invalid("ALLOWED_ROOTS");
     }) ?? [];
+  // A project ID alone could also identify a different deployment's project.
+  const trustedProjects = env.OVERLEAF_MCP_TRUSTED_PROJECTS?.split(",").map(value => {
+    const parts = /^(https?:\/\/[^/]+)\/project\/([a-f0-9]{24})\/?$/i.exec(value.trim());
+    if (!parts) return invalid("TRUSTED_PROJECTS");
+    return projectKey({ origin: parts[1], projectId: parts[2] });
+  }) ?? [];
   const logLevel = logLevels.find(level => level === value("LOG_LEVEL", "info")) ?? invalid("LOG_LEVEL");
   return {
     homeDir,
@@ -71,6 +78,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
     allowedOrigins: [...new Set(origins)],
     allowedOriginsExplicit,
     allowedRoots,
+    trustedProjects,
     allowLocalCompile: bool("ALLOW_LOCAL_COMPILE", true),
     allowShellEscape: bool("ALLOW_SHELL_ESCAPE", false),
     allowFileCredentials: bool("ALLOW_FILE_CREDENTIALS", false),

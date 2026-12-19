@@ -2,6 +2,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { CompileRunner, noCompiler, type CompileAdapter } from "../latex/compiler.js";
 import { OverleafMcpError } from "../overleaf/errors.js";
+import { projectKey } from "../overleaf/project-resolver.js";
 import { reconcile } from "../overleaf/reconcile.js";
 import { validateProjectRelativePath } from "../utils/path-guard.js";
 import { createSnapshot } from "../overleaf/snapshot.js";
@@ -115,12 +116,17 @@ async function prepareBuild(
   }
 
   const tools = !explicit && deps.config.allowLocalCompile ? await deps.capabilities.localStatus?.() : undefined;
-  const local = deps.config.allowLocalCompile && (!tools || tools.latexmk || tools.docker || tools.tectonic);
+  const policy = {
+    localOnly: binding.syncBackend === "local", projectKey: projectKey(binding), defaultTarget: binding.compileTarget,
+  };
+  // A native executable alone does not make an untrusted workspace a
+  // candidate for local compilation or require access to a Git mirror.
+  const local = deps.config.allowLocalCompile && (!tools || runner.autoTargets(policy).some(t => t !== "remote" && tools[t]));
   const workspace = local ? await workspaceSource(deps, binding, signal) : undefined;
   const initial = await analyze(workspace ?? await remote() ?? noCompiler());
   const { engine, bibliography } = initial.manuscript.detection;
   const target = explicit ?? await runner.resolveTarget({
-    target: "auto", defaultTarget: binding.compileTarget, tools, engine, bibliography, signal,
+    target: "auto", ...policy, tools, engine, bibliography, signal,
     remoteAvailable: async () => !!await remote(),
   });
   const prepared = target === "remote" && workspace ? await analyze(await remote() ?? noCompiler()) : initial;
@@ -143,13 +149,20 @@ export function registerBuild(server: McpServer, deps: ToolRuntimeDeps) {
         const binding = project.binding ?? bindingFor(deps, project);
         const { source, manuscript, target } = await prepareBuild(deps, runner, binding, args, extra.signal);
         await progress(1, 3, "Compiling " + manuscript.root + " with " + target);
+        // Keep progress strictly increasing below the final step, even for
+        // remote builds that don't report intermediate compiler phases.
+        let updates = 0;
+        const compiling = (message: string) => progress(3 - 1 / ++updates, 3, message);
+        const heartbeat = extra._meta?.progressToken === undefined ? undefined : setInterval(() => {
+          void compiling("Still compiling with " + target).catch(() => {});
+        }, deps.config.heartbeatMs).unref();
         const summary = await runner.run({
           ...manuscript, target, snapshot: source.snapshot, localDiverged: source.localDiverged,
           engine: manuscript.detection.engine, requestedEngine: args.engine ?? "auto", bibliography: manuscript.detection.bibliography,
           profile: binding.profile, workspaceId: binding.workspaceId, allowDivergedRemote: args.allowDivergedRemote,
           pageLimit: args.pageLimit, signal: extra.signal, timeoutSec: args.timeoutSec,
-          remote: source.remote, progress: message => progress(2, 3, message),
-        });
+          remote: source.remote, progress: compiling,
+        }).finally(() => clearInterval(heartbeat));
         await progress(3, 3, "Build diagnostics and artifacts saved");
         const notice = target === "remote"
           ? (source.localDiverged ? " Unpublished local edits were omitted." : "") +

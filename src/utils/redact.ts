@@ -11,8 +11,10 @@ export function redact(text: string): string {
       /([?&](?:x-(?:amz|goog)-(?:credential|signature|security-token)|awsaccesskeyid|policy|key-pair-id)=)[^&\s"'#]*/gi,
       "$1" + masked,
     )
+    // Match vendor-prefixed token keys. Colons inside LaTeX identifiers
+    // such as {fig:token:loss} are not diagnostic field separators.
     .replace(
-      /(["']?(?:overleaf_session2|overleaf\.sid|sharelatex\.sid|gclb|cf_clearance|(?:set-)?cookie|authorization|(?:x[-_]?)?_?csrf(?:[-_]?token)?|(?:access[-_]?|git[-_]?)?token|password|secret|(?:x-(?:amz|goog)-)?signature|sig)["']?\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s;&,"']+)/gi,
+      /(["']?(?:overleaf_session2|overleaf\.sid|sharelatex\.sid|gclb|cf_clearance|(?:set-)?cookie|authorization|(?:x[-_]?)?_?csrf(?:[-_]?token)?|(?<![\w:{-])[\w-]*token|token(?=["']?\s*=)|password|secret|(?:x-(?:amz|goog)-)?signature|sig)["']?\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s;&,"']+)/gi,
       "$1" + masked,
     );
 }

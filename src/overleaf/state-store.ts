@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { DatabaseSync, type SQLInputValue, type SQLOutputValue } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { MAX_RETAINED_BUILDS, type Config } from "../config.js";
-import { isPathWithin, validateProjectRelativePath } from "../utils/path-guard.js";
+import { pathsOverlap, validateProjectRelativePath } from "../utils/path-guard.js";
 import { redact } from "../utils/redact.js";
 import { OverleafMcpError, type OverleafErrorCode } from "./errors.js";
 import { validateProfile } from "./identity.js";
@@ -114,6 +114,8 @@ const metadataFields = new Set([
   "operations",
   "conflicts",
   "path",
+  "scope",
+  "foldersToCreate",
   "kind",
   "type",
   "action",
@@ -132,6 +134,8 @@ const metadataFields = new Set([
   "localHash",
   "remoteHash",
   "size",
+  "localSize",
+  "remoteSize",
   "snapshotId",
   "workspaceHash",
   "workspaceId",
@@ -148,6 +152,7 @@ const metadataFields = new Set([
   "engine",
   "target",
   "dockerImage",
+  "syncTeXPrefix",
   "pageCount",
   "pageLimit",
   "errors",
@@ -323,11 +328,10 @@ export class StateStore {
 
   assertWorkspaceAvailable(binding: ProjectBinding): void {
     this.assertPullOwner(binding);
+    const root = (b: ProjectBinding) => b.localRoot ?? join(this.config.homeDir, "workspaces", b.workspaceId, "source");
     for (const other of this.listBindings()) {
       if (other.alias === binding.alias) continue;
-      const a = binding.localRoot, b = other.localRoot;
-      if ((a && b && (isPathWithin(a, b) || isPathWithin(b, a))) ||
-          (!a && !b && binding.workspaceId === other.workspaceId)) {
+      if (pathsOverlap(root(binding), root(other))) {
         throw new OverleafMcpError("WORKSPACE_BUSY", "Another binding uses this workspace.");
       }
     }

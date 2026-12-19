@@ -32,10 +32,14 @@ export const readOnlyAnnotations = {
 
 export const actionAnnotations = { ...readOnlyAnnotations, readOnlyHint: false, idempotentHint: false };
 
-export function formatSuccessResult(markdown: string, data: object): CallToolResult {
+// Only pass manuscript content or already sanitized log slices as verbatim.
+// Keep headers, diagnostics, transport metadata and errors on the default path.
+export function formatSuccessResult(
+  markdown: string, data: object, verbatim: { fields?: object; markdown?: string } = {},
+): CallToolResult {
   return {
-    content: [{ type: "text", text: redact(markdown) }],
-    structuredContent: redactMetadata(data) as Record<string, unknown>,
+    content: [{ type: "text", text: redact(markdown) + (verbatim.markdown ?? "") }],
+    structuredContent: { ...redactMetadata(data) as Record<string, unknown>, ...verbatim.fields },
   };
 }
 

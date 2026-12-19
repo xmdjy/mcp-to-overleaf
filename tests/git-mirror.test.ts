@@ -337,3 +337,24 @@ it("blocks a monorepo publish while another process owns the canonical project l
   }
   expect(await call("publish", { changeSetId })).toMatchObject({ status: "verified" });
 }, 30000);
+
+it("applies only a component-bounded Git directory scope on first pull and subsequent publish", async () => {
+  bareRemote(root, { "notes/one.tex": "A", "notes/sub/two.tex": "B", "notes-old/other.tex": "C" });
+  const pull = await call("inspect", { view: "diff", direction: "pull", path: "notes/" });
+  expect(pull).toMatchObject({ scope: "notes", changes: [{ path: "notes/one.tex" }, { path: "notes/sub/two.tex" }] });
+  expect(await call("pull", { action: "apply", changeSetId: pull.changeSetId })).toMatchObject({
+    applied: ["notes/one.tex", "notes/sub/two.tex"],
+  });
+  expect(existsSync(join(workspace, "notes-old/other.tex"))).toBe(false);
+  expect(state.getBaseline(key, "notes-old/other.tex")).toBeUndefined();
+  writeFileSync(join(workspace, "notes/one.tex"), "A2");
+  writeFileSync(join(workspace, "notes/sub/two.tex"), "B2");
+  writeFileSync(join(workspace, "notes-draft.tex"), "private");
+  const publish = await call("inspect", { view: "diff", path: "notes" });
+  expect(await call("publish", { changeSetId: publish.changeSetId })).toMatchObject({
+    status: "verified", operations: [{ path: "notes/one.tex" }, { path: "notes/sub/two.tex" }],
+  });
+  expect(git(remote, "show", "HEAD:notes/one.tex")).toBe("A2");
+  expect(git(remote, "show", "HEAD:notes/sub/two.tex")).toBe("B2");
+  expect(git(remote, "diff", "--name-only", "HEAD^", "HEAD")).toBe("notes/one.tex\nnotes/sub/two.tex");
+}, 30000);

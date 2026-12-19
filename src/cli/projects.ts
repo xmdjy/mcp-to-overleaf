@@ -6,10 +6,9 @@ import { NativeWebTransport } from "../backends/web/transport.js";
 import { createCredentialStore, readProfiles } from "../overleaf/credentials.js";
 import { discoverProjects, selectOrigin } from "../overleaf/discovery.js";
 import { OverleafMcpError } from "../overleaf/errors.js";
-import { parseReviewPolicy } from "../overleaf/policy.js";
+import { parseReviewPolicy, validateWorkspaceRoot } from "../overleaf/policy.js";
 import { resolveProject, validateAlias } from "../overleaf/project-resolver.js";
 import { StateStore } from "../overleaf/state-store.js";
-import { validateAllowedPath } from "../utils/path-guard.js";
 import { redactMetadata } from "../utils/redact.js";
 
 function usage(): never {
@@ -105,19 +104,19 @@ export async function runProjects(args: string[], config: Config) {
     if (values.alias !== undefined) params.unshift(values.alias);
     if (params.length !== 2) usage();
     const alias = validateAlias(params[0]);
+    const backend = values["sync-backend"] ?? "web";
+    if (backend !== "local" && backend !== "git" && backend !== "web") usage();
     const baseUrl = params[1].includes("/")
       ? config.baseUrl
-      : selectOrigin(config, readProfiles(config.homeDir), profile, origin);
+      : selectOrigin(config, readProfiles(config.homeDir), profile, origin, backend);
     const project = resolveProject(params[1], { ...config, baseUrl });
     if (origin && project.origin !== origin)
       throw new OverleafMcpError("POLICY_DENIED", "Project and base URL differ.");
-    const backend = values["sync-backend"] ?? "web";
-    if (backend !== "local" && backend !== "git" && backend !== "web") usage();
     const compileTarget = values["compile-target"];
     if (compileTarget !== undefined && compileTarget !== "remote" && compileTarget !== "docker" &&
         compileTarget !== "latexmk" && compileTarget !== "tectonic") usage();
     const directory = values["local-root"];
-    const localRoot = directory === undefined ? undefined : validateAllowedPath(directory, config.allowedRoots);
+    const localRoot = directory === undefined ? undefined : validateWorkspaceRoot(config, directory);
     if (localRoot && !statSync(localRoot, { throwIfNoEntry: false })?.isDirectory()) {
       throw new OverleafMcpError("INVALID_PATH", "The local root must be an existing directory.");
     }

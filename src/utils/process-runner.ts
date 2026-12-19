@@ -1,7 +1,10 @@
 import { spawn } from "cross-spawn";
-import { delimiter, isAbsolute } from "node:path";
+import { accessSync, constants, realpathSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, isAbsolute, join, win32 } from "node:path";
 import { KILL_GRACE_MS, MAX_LOG_BYTES } from "../config.js";
 import { OverleafMcpError } from "../overleaf/errors.js";
+import { isPathWithin } from "./path-guard.js";
 
 export interface ProcessOptions {
   input?: string | Buffer;
@@ -19,6 +22,54 @@ export interface ProcessResult {
 }
 
 const windows = process.platform === "win32";
+
+export function windowsSystemExecutable(name: "powershell" | "taskkill" | "icacls" | "whoami") {
+  const root = process.env.SystemRoot ?? process.env.SYSTEMROOT;
+  if (!root || !/^[A-Za-z]:[\\/]/.test(root) || root.includes("\0")) {
+    throw new OverleafMcpError("CAPABILITY_UNAVAILABLE", "Expected an absolute Windows SystemRoot.");
+  }
+  const dir = win32.join(root, "System32");
+  return name === "powershell"
+    ? win32.join(dir, "WindowsPowerShell", "v1.0", "powershell.exe")
+    : win32.join(dir, name + ".exe");
+}
+
+// Resolve the executable before spawn. On Windows a bare command can search
+// the working directory even if neither "." nor an empty entry is on PATH.
+function resolveProgram(command: string, env: NodeJS.ProcessEnv, cwd: string): string {
+  const excluded = [process.cwd(), cwd];
+  const outside = (path: string) => !excluded.some(root => isPathWithin(root, path));
+  const dirs: string[] = [];
+  for (const entry of (env.PATH ?? "").split(delimiter)) {
+    const dir = entry.replace(/^"(.*)"$/, "$1");
+    if (!isAbsolute(dir) || (windows && !/^[A-Za-z]:[\\/]/.test(dir))) continue;
+    try {
+      const real = realpathSync.native(dir);
+      if (outside(real) && statSync(real).isDirectory()) dirs.push(real);
+    } catch {
+      // Missing or inaccessible PATH entry.
+    }
+  }
+  env.PATH = dirs.join(delimiter) || process.execPath;
+  if (isAbsolute(command)) return command;
+  if (/^[\w.-]+$/.test(command)) {
+    const suffixes = !windows || /\.(exe|com)$/i.test(command) ? [""] : [".exe", ".com"];
+    for (const dir of dirs) {
+      for (const suffix of suffixes) {
+        const path = join(dir, command + suffix);
+        try {
+          if (!statSync(path, { throwIfNoEntry: false })?.isFile() || !outside(path)) continue;
+          accessSync(path, constants.X_OK);
+          return path;
+        } catch {
+          // Try the next trusted PATH entry.
+        }
+      }
+    }
+  }
+  throw new OverleafMcpError("CAPABILITY_UNAVAILABLE", "Cannot find the requested executable on PATH.");
+}
+
 const inherited = [
   "PATH",
   "HOME",
@@ -84,7 +135,7 @@ export async function runProcessBytes(
   args: string[],
   options: ProcessOptions = {},
 ): Promise<Omit<ProcessResult, "stdout"> & { stdout: Buffer }> {
-  const { input, cwd, timeoutMs = 180000, signal, maxOutputBytes = MAX_LOG_BYTES } = options;
+  const { input, cwd = tmpdir(), timeoutMs = 180000, signal, maxOutputBytes = MAX_LOG_BYTES } = options;
   if (signal?.aborted) throw new OverleafMcpError("CANCELLED", "Process cancelled.");
   if (
     !Number.isSafeInteger(maxOutputBytes) ||
@@ -96,6 +147,8 @@ export async function runProcessBytes(
     throw new OverleafMcpError("INVALID_ARGS", "Invalid process limits.");
   }
   const env = sanitizedEnv(options.env);
+  const program = resolveProgram(command, env, cwd);
+  const taskkill = windows ? windowsSystemExecutable("taskkill") : undefined;
   // Never inherit Git configuration, repository selectors, tracing, or tokens.
   // Only explicit Git requests can opt into these variables.
   if (command === "git") {
@@ -108,7 +161,7 @@ export async function runProcessBytes(
     }
   }
   return new Promise((resolve, reject) => {
-    const child = spawn(command, args, {
+    const child = spawn(program, args, {
       cwd,
       env,
       detached: !windows,
@@ -125,8 +178,9 @@ export async function runProcessBytes(
       failure = reason;
       const pid = child.pid;
       if (!pid) return;
-      if (windows) {
-        const killer = spawn("taskkill", ["/pid", String(pid), "/T", "/F"], {
+      if (taskkill) {
+        const killer = spawn(taskkill, ["/pid", String(pid), "/T", "/F"], {
+          cwd: tmpdir(),
           env: sanitizedEnv(),
           windowsHide: true,
           stdio: "ignore",

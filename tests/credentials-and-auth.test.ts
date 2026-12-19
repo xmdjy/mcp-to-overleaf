@@ -30,6 +30,7 @@ function config() {
 }
 afterEach(() => {
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
@@ -156,11 +157,13 @@ describe("credential stores", () => {
     "pipes all %s secrets over stdin and never downgrades an indexed credential",
     async platform => {
       const cfg = config();
+      if (platform === "win32") vi.stubEnv("SystemRoot", "D:\\Windows");
       const calls: { command: string; args: string[]; input?: string }[] = [];
       let value = "";
       const native = new NativeCredentialStore(cfg, {
         platform,
         run: async (command, args, options) => {
+          expect(options?.cwd).toBe(cfg.homeDir);
           const input = options?.input;
           calls.push({ command, args, input });
           if (platform === "win32") {
@@ -176,7 +179,10 @@ describe("credential stores", () => {
       expect(value).toBeTruthy();
       if (platform === "darwin") expect(calls[0]).toMatchObject({ command: "/usr/bin/security", args: ["-i"] });
       if (platform === "linux") expect(calls[0].command).toBe("secret-tool");
-      if (platform === "win32") expect(calls[0].args.join(" ")).toContain("CurrentUser");
+      if (platform === "win32") {
+        expect(calls[0].command).toBe("D:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+        expect(calls[0].args.join(" ")).toContain("CurrentUser");
+      }
       const argv = JSON.stringify(calls.map(c => c.args));
       expect(argv).not.toContain(value);
       expect(argv).not.toContain("fake-secret");
@@ -212,6 +218,10 @@ describe("auth CLI", () => {
     if (isTTY) expect(stream.setRawMode.mock.calls).toEqual([[true], [false]]);
     expect(JSON.stringify([err.mock.calls, write.mock.calls])).not.toContain("fake-secret");
     expect(write.mock.calls[0][0]).toContain("file");
+    if (process.platform === "win32") {
+      expect(write.mock.calls[0][0]).toContain("Windows ACL");
+      expect(write.mock.calls[0][0]).not.toContain("0600");
+    }
     const persisted = await createCredentialStore(cfg, true).get({
       origin: cfg.baseUrl,
       profile: "default",

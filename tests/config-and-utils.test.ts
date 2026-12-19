@@ -183,3 +183,9 @@ it("masks signed URL credentials, HTML bootstrap tokens and authorization assign
     stderr.mockRestore();
   }
 });
+
+it("distinguishes a LaTeX label from diagnostic token assignments", () => {
+  const label = "\\ref{fig:token:loss} \\ref{token:loss} \\ref{fig:access-token:loss}";
+  expect(redact("oauth_token=PRIVATE ?github_token=PRIVATE personal_access_token=PRIVATE")).not.toContain("PRIVATE");
+  expect(redact(label + " token: SECRET refresh_token=SECRET")).toBe(label + " token: [REDACTED] refresh_token=[REDACTED]");
+});

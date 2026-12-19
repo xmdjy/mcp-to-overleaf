@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { gunzipSync, gzipSync } from "node:zlib";
+import { gzipSync } from "node:zlib";
 import { loadConfig, MAX_ASSET_BYTES, MAX_LOG_SLICE_BYTES, MAX_RENDER_BYTES, MAX_RETAINED_BUILDS } from "../src/config.js";
 import { StateStore } from "../src/overleaf/state-store.js";
 import { OverleafMcpError } from "../src/overleaf/errors.js";
@@ -318,8 +318,8 @@ describe("structured LaTeX diagnostics", () => {
 
   it("handles file-line errors, wrapped warnings, Biber, aux labels and a one-page output", () => {
     const result = parseDiagnostics({
-      log: "LaTeX Warning: Label `a' multiply defined.\nLaTeX Warning: Citation 'missing' on page 1 undefined on input\n line 20.",
-      compilerOutput: "./parts/chapter.tex:7: Missing $ inserted.\nOutput written on a.pdf (1 page, 123 bytes).",
+      log: "LaTeX Warning: Label `a' multiply defined.\nLaTeX Warning: Citation 'missing' on page 1 undefined on input\n line 20.\n" +
+        "./parts/chapter.tex:7: Missing $ inserted.\nOutput written on a.pdf (1 page, 123 bytes).",
       blg: "[50] Utils.pm:410> ERROR - Cannot find 'no.bib'!",
       aux: "\\newlabel{a}{}\n\\newlabel{a}{}\n\\citation{ok,missing,*}\n\\bibcite{ok}{1}",
       pageLimit: 1,
@@ -334,7 +334,7 @@ describe("structured LaTeX diagnostics", () => {
     expect(parseDiagnostics({ log: "No pages of output.", pageLimit: 8 }).pageLimitExceeded).toBeUndefined();
   });
 
-  it("coalesces repeated diagnostics from latexmk while retaining distinct occurrences", () => {
+  it("ignores resolved console warnings and missing-input notices but keeps them when no final log is available", () => {
     const report = parseDiagnostics({
       log: [
         "(./main.tex",
@@ -345,12 +345,14 @@ describe("structured LaTeX diagnostics", () => {
       ].join("\n"),
       compilerOutput: [
         "LaTeX Warning: Reference 'foo' on page 1 undefined on input line 12.",
-        "Latexmk: Missing input file 'missing.tex' (or dependence on it) from following:",
+        "Latexmk: Missing input file 'main.aux' (or dependence on it) from following:",
       ].join("\n"),
     });
     expect(report.diagnostics).toMatchObject([
       { code: "UNDEFINED_REFERENCE", key: "foo", file: "main.tex", line: 12 },
       { code: "UNDEFINED_REFERENCE", key: "foo", file: "main.tex", line: 22 },
+    ]);
+    expect(parseDiagnostics({ compilerOutput: "Latexmk: Missing input file 'missing.tex'" }).diagnostics).toMatchObject([
       { code: "MISSING_FILE", key: "missing.tex" },
     ]);
   });
@@ -409,7 +411,8 @@ describe("bounded page lookup", () => {
     const runProcess = async (cmd: string, args: string[]) => {
       if (cmd !== "synctex" || args.slice(0, -1).join(" ") !== "view -i 12:3:sections/body.tex -o") throw new Error();
       const cliDir = dirname(args.at(-1)!);
-      if (!readFileSync(join(cliDir, "output.synctex")).equals(gunzipSync(gz))) throw new Error("unsafe CLI index");
+      const text = readFileSync(join(cliDir, "output.synctex"), "utf8");
+      if (!text.includes("Input:1:sections/body.tex\n") || text.includes("appendix/body.tex")) throw new Error("unsafe CLI index");
       if (existsSync(join(cliDir, "output.synctex.gz"))) throw new Error("CLI could choose the gzip index");
       return { code: 0, stdout: "SyncTeX result begin\nPage:5\nPage:5\nPage:6\n", stderr: "" };
     };
@@ -433,7 +436,7 @@ describe("bounded page lookup", () => {
   it("can use the CLI with an uncompressed index", async () => {
     const dir = privateDir();
     writeFileSync(join(dir, "output.pdf"), "%PDF-1.5\n");
-    writeFileSync(join(dir, "output.synctex"), "SyncTeX Version:1\n");
+    writeFileSync(join(dir, "output.synctex"), "SyncTeX Version:1\nInput:1:./sections/body.tex\n");
     const result = await resolvePages({
       locate, pdfPath: join(dir, "output.pdf"), tools: { synctex: true },
       runProcess: async () => ({ code: 0, stdout: "Page:4", stderr: "" }),
@@ -626,4 +629,3 @@ describe("private build artifacts", () => {
     await expect(readArtifact({ ...options, runProcess: large })).rejects.toMatchObject({ code: "OUTPUT_LIMIT_EXCEEDED" });
   });
 });
-

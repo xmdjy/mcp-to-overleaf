@@ -14,7 +14,7 @@ const help = [
   "    [--compile-target remote|latexmk|docker|tectonic]",
   "    [--review-policy warn|protect] [--default-root PATH] [--root PATH] [--include GLOB] [--exclude GLOB]",
   "mcp-to-overleaf projects remove ALIAS     Remove a local binding only.",
-  "mcp-to-overleaf doctor [--project ALIAS_OR_ID_OR_URL] [--json] [--file-store]",
+  "mcp-to-overleaf doctor [--project ALIAS_OR_ID_OR_URL] [--sync-backend web|git] [--json] [--file-store]",
   "",
   "Use --profile NAME and --base-url ORIGIN to select an account.",
   "Paste browser cURL, Cookie header, session value or Git token at the hidden prompt.",

@@ -38,6 +38,9 @@ export type CompileAdapter = (args: {
 interface TargetOptions {
   target?: CompileTarget | "auto";
   defaultTarget?: CompileTarget;
+  /** A synced workspace also produces a "local" snapshot. Only the binding establishes local-only provenance. */
+  localOnly?: boolean;
+  projectKey?: string;
   engine: string;
   bibliography?: string;
   remoteAvailable?: boolean | (() => Promise<boolean>);
@@ -109,7 +112,7 @@ async function collectOutputs(out: string, buildDir: string, root: string, conso
 
 export function noCompiler(): never {
   throw new OverleafMcpError("NO_COMPATIBLE_COMPILER", "No compatible compiler is available.", {
-    nextAction: "Install latexmk with a matching TeX engine, prepare a local TeX Live Docker image, or authenticate with auth --mode web.",
+    nextAction: "Prepare a local TeX Live Docker image or authenticate with auth --mode web. For trusted sources you can explicitly select latexmk or tectonic.",
   });
 }
 
@@ -155,7 +158,7 @@ function toolchain(raw: RawBuildResult, log: string, localEngine?: string) {
 
 export class CompileRunner {
   constructor(
-    private readonly config: Pick<Config, "homeDir" | "timeoutSec" | "allowLocalCompile" | "allowShellEscape" | "dockerImage">,
+    private readonly config: Pick<Config, "homeDir" | "timeoutSec" | "allowLocalCompile" | "allowShellEscape" | "dockerImage" | "trustedProjects">,
     private readonly state: Pick<StateStore, "saveBuild">,
     private readonly processRunner?: typeof runProcess,
   ) {}
@@ -163,7 +166,7 @@ export class CompileRunner {
   private async probe(command: string, args: string[], signal?: AbortSignal) {
     try {
       const result = await (this.processRunner ?? runProcess)(command, args, {
-        env: compilerEnv(), timeoutMs: 5000, maxOutputBytes: 65536, signal,
+        cwd: this.config.homeDir, env: compilerEnv(), timeoutMs: 5000, maxOutputBytes: 65536, signal,
       });
       return result.code === 0;
     } catch (error) {
@@ -177,6 +180,13 @@ export class CompileRunner {
     return this.probe("docker", inspectImageArgs(this.config.dockerImage), signal);
   }
 
+  autoTargets({ localOnly, projectKey, defaultTarget }: Pick<TargetOptions, "localOnly" | "projectKey" | "defaultTarget">) {
+    const trusted = localOnly || (projectKey && this.config.trustedProjects.includes(projectKey));
+    const order: CompileTarget[] = trusted ? ["latexmk", "docker", "tectonic", "remote"] : ["docker", "remote"];
+    if (defaultTarget) order.unshift(defaultTarget);
+    return [...new Set(order)];
+  }
+
   /** Choose once, before any compiler is invoked. A LaTeX error is a build
    * result and never an invitation to retry against a different source. */
   async resolveTarget(options: TargetOptions): Promise<CompileTarget> {
@@ -188,9 +198,7 @@ export class CompileRunner {
       }
       return target;
     }
-    const order: CompileTarget[] = ["latexmk", "docker", "tectonic", "remote"];
-    if (defaultTarget) order.unshift(defaultTarget);
-    for (const candidate of new Set(order)) {
+    for (const candidate of this.autoTargets(options)) {
       if (candidate === "remote") {
         if (typeof remoteAvailable === "function" ? await remoteAvailable() : remoteAvailable) return candidate;
         continue;
@@ -273,7 +281,7 @@ export class CompileRunner {
     if (signal?.aborted) cancelled();
     const target = await this.resolveTarget({
       ...request, target: request.target ?? (request.remote && !request.defaultTarget ? "remote" : "auto"),
-      remoteAvailable: request.remoteAvailable ?? !!request.remote,
+      projectKey: snapshot.projectKey, remoteAvailable: request.remoteAvailable ?? !!request.remote,
     });
     if (target === "remote" && localDiverged && !request.allowDivergedRemote) {
       throw new OverleafMcpError("LOCAL_DIVERGED", "A remote build would omit unpublished workspace edits.", {
@@ -311,7 +319,8 @@ export class CompileRunner {
       }
       const analysis = parseDiagnostics({
         log: logicalPaths(logs.log), blg: logicalPaths(logs.blg), aux: logs.aux,
-        compilerOutput: logicalPaths(raw.compilerOutput ?? ""), pageLimit,
+        compilerOutput: !logs.log || raw.status === "error" ? logicalPaths(raw.compilerOutput ?? "") : undefined,
+        pageLimit,
       });
       if (target !== "remote") {
         for (const item of analysis.diagnostics) {
@@ -327,6 +336,7 @@ export class CompileRunner {
         compatibilityWarning: "Tectonic is a XeTeX-based preview. Compatibility with " + request.engine + " is unverified.",
       } : {};
       const dockerImage = target === "docker" ? this.config.dockerImage : undefined;
+      const syncTeXPrefix = target === "remote" ? "/compile/" : target === "docker" ? "/src/" : prefix;
       const { detection, rootSource, candidates, candidatesTruncated } = request;
       const summary = {
         ...details, backend: snapshot.backend, compilerVersion, sourceVerification, localDiverged, pdfPath: outputPdf(buildDir),
@@ -344,7 +354,7 @@ export class CompileRunner {
         projectKey: snapshot.projectKey,
         buildDir,
         summaryJson: JSON.stringify({
-          profile, workspaceId, sourceVerification, errors, warnings, pageCount, pageLimit, localDiverged, dockerImage,
+          profile, workspaceId, sourceVerification, errors, warnings, pageCount, pageLimit, localDiverged, dockerImage, syncTeXPrefix,
         }),
         remoteContextJson: raw.remoteContext && JSON.stringify(raw.remoteContext),
       });
@@ -369,4 +379,3 @@ export class CompileRunner {
     }
   }
 }
-

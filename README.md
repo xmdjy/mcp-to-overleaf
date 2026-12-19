@@ -19,6 +19,8 @@ Sign in to Overleaf in a browser. Open Developer Tools → Network, reload the p
 
 Keep the paste out of chat, shell commands, logs and MCP settings. For a trusted secret provider that writes to a pipe, use `auth --mode web --stdin`. Native storage uses macOS Keychain, Linux Secret Service or Windows DPAPI. On a headless system, `--file-store` opts into an **unencrypted** private file. To read it from MCP, set `OVERLEAF_MCP_ALLOW_FILE_CREDENTIALS=true` in the server environment. Use `auth status` to list profiles and `auth logout --mode web` to remove the saved session.
 
+On Windows, plaintext storage requires a verified current-user-only ACL. Use DPAPI if the ACL check fails. On macOS, the CLI shortens oversized Keychain commands before saving by keeping only session, routing, clearance and CSRF cookies, including any custom `--cookie-name`. If the command still exceeds 3,800 bytes, the previous entry stays intact. Paste a shorter session cookie or token.
+
 ## Connect an agent
 
 Use an absolute path to the built file. Replace `node` with the absolute Node executable if your editor has a different PATH. Launching without arguments or with `serve` reserves stdout for JSON-RPC.
@@ -63,6 +65,12 @@ Restart the client and check the six tools. Use the same account, private home a
 5. Build with `{"project":"paper","target":"remote"}`. Remote compilation uses the Web project and never publishes local edits. If edits diverge, publish them first or explicitly set `allowDivergedRemote` to inspect the remote version alone.
 6. Request `{"buildId":"ID_FROM_BUILD","kind":"pages","locate":{"file":"main.tex","line":42},"pages":[2]}`. Remote SyncTeX, local SyncTeX and the bounded index reader take priority over explicit pages. Without a renderer, use `pdfPath` and the resolved page numbers. Check `stale` before drawing conclusions.
 
+To review just one file or directory, add `"path":"chapters/methods"` to a diff request. The returned `changeSetId` limits publication or pull application to that scope. For a scoped pull, use `"direction":"pull"` and pass the ID to `overleaf_pull` with `"action":"apply"`. The preview lists every changed path in scope with its status, action and byte sizes. Web previews also list parent folders needed for new files. Modified text files include bounded unified diffs. Check any truncated or omitted text separately before approving. Diff requests reject `limit` and other display filters.
+
+Web diffs report comment and tracked-change risks. The `protect` policy blocks risky edits. Web text uses LF line endings and ShareJS refuses non-BMP insertions. History documents with active tracked changes are read-only. If a diff exceeds the safe edit budget, publish smaller edits.
+
+For new assets, use collision-resistant versioned filenames. Overleaf can overwrite a same-name file uploaded by someone else between the final check and the upload. The preview and receipt identify these paths in `assetUploadRisk`. Replacing a known existing asset requires `allowAssetOverwrite: true`.
+
 A changed snapshot requires a fresh preview. A repeated successful publish returns the recorded receipt. On `PARTIAL_WRITE`, `OUTCOME_UNKNOWN` or `requiresPull`, inspect status and reconcile on the original backend before publishing again. Comments are read-only and coverage varies by deployment.
 
 ## Project settings and compilation
@@ -76,17 +84,21 @@ node dist/index.js projects --bindings --json
 
 If your account supports Overleaf Git, authenticate with `node dist/index.js auth --mode git` and paste the Git token at the hidden prompt. Use `--sync-backend git` when adding the binding or `syncBackend: "git"` on first pull. Git synchronization uses a private mirror. Project discovery, remote compilation and review comments still need Web authentication. A local-only binding uses `--sync-backend local --local-root DIR`.
 
-The selected root comes from the explicit tool argument, the configured default, the verified Overleaf root or a unique inferred document, in that order. For `AMBIGUOUS_ROOT`, choose from `candidates`. Specify `engine` to override detection. The `detection` object records the engine, bibliography backend, source, confidence and evidence. Offline analysis uses the last pull's Web settings when available.
+When Web and Git accounts use different origins, specify `--sync-backend git` or `--sync-backend web` with `projects add` or `doctor` to select the matching profile for a bare project ID. An explicit project URL selects its own origin.
+
+The selected root comes from the explicit tool argument, the configured default, the verified Overleaf root or a unique inferred document, in that order. For `AMBIGUOUS_ROOT`, choose from `candidates`. The `detection` object records the engine, bibliography backend, source, confidence and evidence. Offline analysis uses the last pull's Web settings when available.
+
+Specify `engine` to override detection for latexmk or Docker. Remote builds always use the project's compiler setting. If an explicit engine differs, the tool returns `CAPABILITY_UNAVAILABLE` before compiling. Build summaries show `requestedEngine` and `observedEngine`. For remote builds, `engineSource` indicates whether the TeX log or the project setting supplied the observed value. When a failed remote compile returns diagnostics, use `error.details.buildId` with `overleaf_artifact` to retrieve them.
 
 | Target | Behavior |
 | --- | --- |
-| `auto` (default) | Tries the project preference, compatible latexmk, a local Docker image, compatible Tectonic preview, then authenticated Web compilation. A manuscript error ends the build. |
+| `auto` (default) | Tries the project's explicit `--compile-target` first, if configured. For Web, Git and unbound projects, the remaining order is Docker → authenticated Web compilation. For local-only or explicitly trusted projects, the remaining order is compatible latexmk → Docker → compatible Tectonic preview → authenticated Web compilation. Unavailable targets are skipped. A manuscript error ends the build. |
 | `remote` | Builds on Overleaf. The server rechecks the remote revision after downloading the outputs. |
 | `latexmk` | Uses pdfLaTeX, XeLaTeX or LuaLaTeX in a temporary snapshot with a separate output directory. Project rc files and shell escape are disabled by default. |
 | `docker` | Requires a locally installed image with latexmk. For the default image, explicitly run `docker pull texlive/texlive:latest` if desired. Builds run without networking, with read-only source and a writable output mount. |
 | `tectonic` | XeTeX-based preview with unverified compatibility. Check the final result on the submission toolchain. |
 
-Use native compilation only for trusted manuscripts. The compiler runs with your OS account's permissions even with restrictive TeX file access and a minimal environment. For untrusted sources, select Docker explicitly with a trusted image or disable local compilation. The server never pulls Docker images. Page rendering uses host `pdftoppm` or `mutool`, then the matching Docker image's `pdftoppm` for Docker builds. A request can render up to five pages.
+Pulling a remote project into a local workspace preserves its remote trust policy. Only choose `target: "latexmk"`, `target: "tectonic"`, a native project preference or a trusted project URL for manuscripts you trust. Native compilers run with your OS account's permissions. If no permitted target is available, `auto` returns `NO_COMPATIBLE_COMPILER`. The server never pulls Docker images. Page rendering uses host `pdftoppm` or `mutool`, then the matching Docker image's `pdftoppm` for Docker builds. A request can render up to five pages.
 
 ## Environment
 
@@ -101,10 +113,11 @@ All names below have the prefix `OVERLEAF_MCP_`. Set them for both the CLI and t
 | `DEFAULT_PROFILE` | `default` | Account profile for unbound projects |
 | `ALLOW_FILE_CREDENTIALS` | `false` | Permit the private file credential store |
 | `ALLOW_LOCAL_COMPILE` | `true` | Permit native, Docker and Tectonic builds |
+| `TRUSTED_PROJECTS` | None | Comma-separated full project URLs such as `https://www.overleaf.com/project/0123456789abcdef01234567` eligible for automatic native compilation |
 | `ALLOW_SHELL_ESCAPE` | `false` | Enable shell escape for latexmk only with trusted sources |
 | `DOCKER_IMAGE` | `texlive/texlive:latest` | Local image reference |
 | `TIMEOUT_SEC` | `180` | Default timeout, 10–1800 seconds |
-| `HEARTBEAT_MS` | `15000` | Heartbeat interval, 1000–60000 ms |
+| `HEARTBEAT_MS` | `15000` | Progress notification interval during compilation for requests with a progress token, 1000–60000 ms |
 | `BUILD_TTL_MS` | `3600000` | Build lifetime, 60000–86400000 ms, up to 32 builds |
 | `CHANGESET_TTL_MS` | `900000` | Preview lifetime, 60000–3600000 ms |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error` |

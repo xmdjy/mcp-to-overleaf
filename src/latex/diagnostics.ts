@@ -30,6 +30,7 @@ export interface DiagnosticInput {
 
 const warningKey = /\b(Citation|Reference|Label)\s+[`'"]([^'"]+)['"]/i;
 const missingFile = /(?:File\s+|can't find file\s+)[`'"]([^'"]+)['"](?:\s+not found|\.)/i;
+const driverError = /^Latexmk:\s*(?:Fatal\b|Errors?\b|Failure\b|Maximum runs\b|.*\bfailed\b)/i;
 const blgError =
   /(?:^Repeated entry|^I (?:couldn't|found no|was expecting)|^Illegal,|---line \d+ of file |(?:^|\s)(?:ERROR|FATAL) - |^BibTeX error)/i;
 
@@ -63,9 +64,13 @@ export function parseDiagnostics({ log, blg, aux, compilerOutput, pageLimit }: D
     diagnostics.push({ ...item, message: redact(message) });
   }
 
-  for (const input of [log, compilerOutput, blg]) {
+  // latexmk's console contains every pass. Once a TeX log is present,
+  // keep only explicit errors from the driver itself alongside that log.
+  for (const input of [log || compilerOutput, blg]) {
     if (!input) continue;
-    const lines = input.replace(/on input[ \t]*\r?\n\s*(?:\([^)\r\n]+\)\s*)?line /gi, "on input line ");
+    const lines = input
+      .replace(/on input[ \t]*\r?\n\s*(?:\([^)\r\n]+\)\s*)?line /gi, "on input line ")
+      .replace(/^(Output written on [^\r\n]{1,2048})\r?\n[ \t]*(?=\(\d+ pages?\b)/gmi, "$1 ");
     const files: string[] = [];
     for (const match of lines.matchAll(/[^\r\n]+/g)) {
       const text = match[0].slice(0, maxLine).trim();
@@ -110,7 +115,7 @@ export function parseDiagnostics({ log, blg, aux, compilerOutput, pageLimit }: D
         add({ ...warning, code: "PACKAGE_WARNING" });
       } else if (blgError.test(message)) {
         add({ code: "BIBTEX_ERROR", severity: "error", message, file: message.match(/of file (.+)/i)?.[1], line });
-      } else if (location || /^!|^(?:LaTeX|Package \S+) Error:/.test(text)) {
+      } else if (location || driverError.test(text) || /^!|^(?:LaTeX|Package \S+) Error:/.test(text)) {
         const start = match.index + match[0].length;
         const next = lines.slice(start, start + maxLine).match(/^(?:\r?\n[^!\r\n]*){0,4}\r?\nl\.(\d+)/);
         add({
@@ -118,6 +123,13 @@ export function parseDiagnostics({ log, blg, aux, compilerOutput, pageLimit }: D
           line: line ?? (next ? Number(next[1]) : undefined),
         });
       }
+    }
+  }
+
+  if (log && compilerOutput && log !== compilerOutput) {
+    for (const [line] of compilerOutput.matchAll(/^Latexmk:[^\r\n]*/gmi)) {
+      const message = line.slice(0, maxLine).trim();
+      if (driverError.test(message)) add({ code: "LATEX_ERROR", severity: "error", message });
     }
   }
 
@@ -159,4 +171,3 @@ export function parseDiagnostics({ log, blg, aux, compilerOutput, pageLimit }: D
     pageLimitExceeded: pageLimit !== undefined && pageCount !== undefined ? pageCount > pageLimit : undefined,
   };
 }
-

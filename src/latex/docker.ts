@@ -9,6 +9,29 @@ export function inspectImageArgs(image: string) {
   return ["image", "inspect", "--format={{.Id}}", "--", image];
 }
 
+const userNamespaces = new WeakMap<typeof runProcess, { enabled: boolean; expires: number }>();
+
+async function dockerUser(execute: typeof runProcess, { cwd, signal }: ProcessOptions) {
+  if (!process.getuid || !process.getgid) return [];
+  const host = ["--user", process.getuid() + ":" + process.getgid()];
+  const cached = userNamespaces.get(execute);
+  if (cached && cached.expires > Date.now()) return cached.enabled ? [] : host;
+  try {
+    const info = await execute("docker", ["info", "--format", "{{json .SecurityOptions}}"], {
+      cwd, signal, env: compilerEnv(), timeoutMs: 5000, maxOutputBytes: 65536,
+    });
+    if (info.code !== 0) return host;
+    // A remapped UID cannot open the caller's private staging files as the
+    // numeric host UID. Leave container UID selection to the mapped daemon.
+    const enabled = /\b(?:rootless|userns)\b/i.test(info.stdout);
+    userNamespaces.set(execute, { enabled, expires: Date.now() + 60_000 });
+    return enabled ? [] : host;
+  } catch (error) {
+    if (!(error instanceof OverleafMcpError) || signal?.aborted || error.code === "CANCELLED") throw error;
+    return host;
+  }
+}
+
 // Both operations expose exactly one input and a fresh, disposable output directory.
 // --pull=never also protects against the image disappearing between inspect and run.
 export async function runContainer(
@@ -16,7 +39,7 @@ export async function runContainer(
   out: string, command: string[], options: ProcessOptions,
 ) {
   const container = "mcp-overleaf-" + randomUUID();
-  const user = process.getuid && process.getgid ? ["--user", process.getuid() + ":" + process.getgid()] : [];
+  const user = await dockerUser(execute, options);
   const mount = "source" in input ? input.source + ":/src:ro" : input.pdf + ":/input.pdf:ro";
   const args = [
     "run", "--rm", "--pull=never", "--network=none", "--name", container, ...user, "--env", "HOME=/tmp",
@@ -28,7 +51,7 @@ export async function runContainer(
   } catch (error) {
     // Terminating the client alone may leave the daemon job running.
     if (!(error instanceof OverleafMcpError && error.code === "CAPABILITY_UNAVAILABLE")) {
-      await execute("docker", ["rm", "-f", container], { env: compilerEnv(), timeoutMs: 5000 }).catch(() => {});
+      await execute("docker", ["rm", "-f", container], { cwd: options.cwd, env: compilerEnv(), timeoutMs: 5000 }).catch(() => {});
     }
     throw error;
   }

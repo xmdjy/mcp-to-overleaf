@@ -1,12 +1,13 @@
 import { statSync } from "node:fs";
+import { tmpdir } from "node:os";
 import type { Config } from "../config.js";
 import { listProjects } from "../backends/web/projects.js";
 import { verifyWebSession, webAuthState } from "../backends/web/session.js";
 import type { WebTransport } from "../backends/web/transport.js";
 import { runProcess } from "../utils/process-runner.js";
-import { validateAllowedPath } from "../utils/path-guard.js";
 import type { CredentialStore, ProfileMetadata } from "./credentials.js";
 import { selectOrigin } from "./discovery.js";
+import { validateWorkspaceRoot } from "./policy.js";
 import type { CapabilityState, LocalTool, ProjectBinding, ProjectIdentity, WebAuthState } from "./types.js";
 
 const versions: Record<LocalTool, string[]> = {
@@ -24,7 +25,7 @@ export type ToolProbe = (tool: LocalTool, args: string[], signal: AbortSignal) =
 function hasWorkspace(binding: ProjectBinding | undefined, config: Config): boolean {
   if (!binding?.localRoot) return false;
   try {
-    return statSync(validateAllowedPath(binding.localRoot, config.allowedRoots)).isDirectory();
+    return statSync(validateWorkspaceRoot(config, binding.localRoot)).isDirectory();
   } catch {
     return false;
   }
@@ -32,7 +33,7 @@ function hasWorkspace(binding: ProjectBinding | undefined, config: Config): bool
 
 async function available(tool: LocalTool, args: string[], signal: AbortSignal): Promise<boolean> {
   try {
-    return (await runProcess(tool, args, { signal, timeoutMs: 5000, maxOutputBytes: 65536 })).code === 0;
+    return (await runProcess(tool, args, { cwd: tmpdir(), signal, timeoutMs: 5000, maxOutputBytes: 65536 })).code === 0;
   } catch {
     return false;
   }

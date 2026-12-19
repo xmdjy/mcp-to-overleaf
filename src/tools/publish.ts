@@ -7,6 +7,7 @@ import { publicationError, publicationWarnings, recoveryAdvice, warningNotice } 
 import { replacedEntity } from "../overleaf/reconcile.js";
 import type { ChangeSetRecord } from "../overleaf/types.js";
 import { compareSync, projectFor, type Project } from "./project.js";
+import { scopedComparison } from "./diff.js";
 import { planJson } from "./pull.js";
 import { actionAnnotations, formatErrorResult, formatSuccessResult, type ToolRuntimeDeps } from "./shared.js";
 
@@ -70,7 +71,8 @@ async function publish(
       "An earlier publication needs reconciliation.", { nextAction: recoveryAdvice, details: { operations: recovery } });
   }
 
-  const comparison = await compareSync(deps, binding, signal, "publish");
+  const { scope } = JSON.parse(plan.planJson);
+  const comparison = scopedComparison(await compareSync(deps, binding, signal, "publish"), "publish", scope ?? undefined);
   if (comparison.transport !== plan.transport || planJson(comparison) !== plan.planJson) {
     throw new OverleafMcpError("STALE_BASE", "The workspace, baseline or remote changed. Preview again.");
   }

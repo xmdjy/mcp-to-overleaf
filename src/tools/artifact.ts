@@ -56,7 +56,9 @@ export function registerArtifact(server: McpServer, deps: ToolRuntimeDeps) {
         data.pdfPath && `PDF at \`${data.pdfPath}\`.`,
         data.renderFallback && "No page image rendered.",
       ].filter(Boolean).join(" ");
-      const result = formatSuccessResult(message, { ...data, untrusted: true });
+      const { log, ...metadata } = data;
+      const result = formatSuccessResult(message, { ...metadata, untrusted: true },
+        args.kind === "log" ? { fields: { log } } : undefined);
       result.content.push(...images);
       return result;
     } catch (error) {

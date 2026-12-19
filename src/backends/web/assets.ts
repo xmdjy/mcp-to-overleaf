@@ -17,6 +17,17 @@ export function parentPath(path: string): string {
   return path.slice(0, Math.max(0, path.lastIndexOf("/")));
 }
 
+// A new document or asset can require distinct, journaled folder writes.
+// Use the same parent walk in the human preview and the live preflight.
+export function collectMissingParents(path: string, folders: ReadonlySet<string>, missing: Set<string>) {
+  let parent = parentPath(path);
+  while (parent && !folders.has(parent)) {
+    missing.add(parent);
+    parent = parentPath(parent);
+  }
+  return parent;
+}
+
 function stale(): never {
   throw new OverleafMcpError("STALE_BASE", "Remote path, entity or parent folder changed since preview.");
 }
