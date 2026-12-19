@@ -125,6 +125,7 @@ const metadataFields = new Set([
   "root",
   "engine",
   "target",
+  "dockerImage",
   "pageCount",
   "pageLimit",
   "errors",
@@ -192,6 +193,16 @@ function openDatabase(homeDir: string): DatabaseSync {
   const db = new DatabaseSync(path);
   try {
     db.exec(schema);
+    // Upgrade existing M1–M3 homes without resetting bindings or sync baselines.
+    // Serialize column discovery and addition across simultaneous server starts.
+    db.exec("BEGIN IMMEDIATE");
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('project_bindings') WHERE name='compileTarget'").get()) {
+      db.exec("ALTER TABLE project_bindings ADD COLUMN compileTarget TEXT CHECK(compileTarget IN ('remote','latexmk','docker','tectonic'))");
+    }
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('workspace_sync') WHERE name='remoteCompiler'").get()) {
+      db.exec("ALTER TABLE workspace_sync ADD COLUMN remoteCompiler TEXT");
+    }
+    db.exec("COMMIT");
     return db;
   } catch (error) {
     db.close();
@@ -333,8 +344,8 @@ export class StateStore {
       }
       this.run(
         `INSERT OR REPLACE INTO project_bindings
-        (alias,origin,projectId,localRoot,workspaceId,syncBackend,reviewPolicy,defaultRoot,roots,profile,include,exclude)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+        (alias,origin,projectId,localRoot,workspaceId,syncBackend,reviewPolicy,defaultRoot,roots,profile,include,exclude,compileTarget)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
         validateAlias(alias),
         origin,
         projectId,
@@ -347,6 +358,7 @@ export class StateStore {
         validateProfile(profile),
         JSON.stringify(binding.include),
         JSON.stringify(binding.exclude),
+        binding.compileTarget ?? null,
       );
     });
   }
@@ -405,13 +417,13 @@ export class StateStore {
   }
 
   // The association survives an empty remote tree, including removal of the last file.
-  getWorkspaceSync(key: string): { workspaceId: string; remoteRoot?: string } | undefined {
-    return this.one("SELECT workspaceId,remoteRoot FROM workspace_sync WHERE projectKey=?", key);
+  getWorkspaceSync(key: string): { workspaceId: string; remoteRoot?: string; remoteCompiler?: string } | undefined {
+    return this.one("SELECT workspaceId,remoteRoot,remoteCompiler FROM workspace_sync WHERE projectKey=?", key);
   }
 
   recordPull(
     binding: ProjectBinding, root: string | undefined, verified: SourceEntry[], removed: string[],
-    reconciled: string[] = [],
+    reconciled: string[] = [], remoteCompiler?: string,
   ): void {
     const key = projectKey(binding);
     this.transaction(() => {
@@ -421,8 +433,8 @@ export class StateStore {
         throw new OverleafMcpError("STALE_BASE", "The project binding changed during pull.");
       }
       this.run(
-        "INSERT OR REPLACE INTO workspace_sync(projectKey,workspaceId,remoteRoot) VALUES(?,?,?)",
-        key, binding.workspaceId, root ? validateProjectRelativePath(root) : null,
+        "INSERT OR REPLACE INTO workspace_sync(projectKey,workspaceId,remoteRoot,remoteCompiler) VALUES(?,?,?,?)",
+        key, binding.workspaceId, root ? validateProjectRelativePath(root) : null, remoteCompiler ?? null,
       );
       const updatedAt = Date.now();
       for (const entry of verified) {

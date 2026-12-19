@@ -119,11 +119,16 @@ export function workspaceInfo(deps: ToolRuntimeDeps, binding: ProjectBinding, re
   const policy = { ...binding, roots: root ? [...binding.roots, root] : binding.roots };
   const ignore = createIgnoreMatcher(policy);
   const base = switching ? [] : deps.state.listBaselines(key).filter(entry => !ignore(entry.path));
-  return { key, localRoot, exists, policy, base, associated: !switching && (!!sync || base.length > 0) };
+  const web = !switching && binding.syncBackend === "web";
+  const rootDoc = web && base.some(e => e.path === root && e.docId) ? root : undefined;
+  const compiler = web ? sync?.remoteCompiler : undefined;
+  const associated = !switching && (!!sync || base.length > 0);
+  const useWorkspace = exists && (associated || binding.syncBackend !== "git");
+  return { key, localRoot, exists, policy, base, rootDoc, compiler, associated, useWorkspace };
 }
 
-export function scanLocal(deps: ToolRuntimeDeps, info: ReturnType<typeof workspaceInfo>) {
-  return scanWorkspace(deps.config.homeDir, info.localRoot, info.key, info.policy, { storeBlobs: false });
+export function scanLocal(deps: ToolRuntimeDeps, info: ReturnType<typeof workspaceInfo>, storeBlobs = false) {
+  return scanWorkspace(deps.config.homeDir, info.localRoot, info.key, info.policy, { storeBlobs });
 }
 
 async function compareSnapshot<T extends SourceSnapshot & { root?: string }>(

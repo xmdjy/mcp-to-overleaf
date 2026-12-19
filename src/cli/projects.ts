@@ -35,6 +35,7 @@ function options(args: string[]) {
         "sync-backend": { type: "string" },
         "review-policy": { type: "string" },
         "default-root": { type: "string" },
+        "compile-target": { type: "string" },
         root: { type: "string", multiple: true },
         include: { type: "string", multiple: true },
         exclude: { type: "string", multiple: true },
@@ -112,6 +113,9 @@ export async function runProjects(args: string[], config: Config) {
       throw new OverleafMcpError("POLICY_DENIED", "Project and base URL differ.");
     const backend = values["sync-backend"] ?? "web";
     if (backend !== "local" && backend !== "git" && backend !== "web") usage();
+    const compileTarget = values["compile-target"];
+    if (compileTarget !== undefined && compileTarget !== "remote" && compileTarget !== "docker" &&
+        compileTarget !== "latexmk" && compileTarget !== "tectonic") usage();
     const directory = values["local-root"];
     const localRoot = directory === undefined ? undefined : validateAllowedPath(directory, config.allowedRoots);
     if (localRoot && !statSync(localRoot, { throwIfNoEntry: false })?.isDirectory()) {
@@ -127,6 +131,7 @@ export async function runProjects(args: string[], config: Config) {
         syncBackend: backend,
         reviewPolicy: parseReviewPolicy(values["review-policy"] ?? "warn"),
         defaultRoot: values["default-root"],
+        compileTarget,
         roots: values.root ?? [],
         include: values.include ?? [],
         exclude: values.exclude ?? [],

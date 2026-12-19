@@ -42,6 +42,7 @@ export function registerArtifact(server: McpServer, deps: ToolRuntimeDeps) {
       const tools = args.kind === "pages" ? await deps.capabilities.localStatus?.() : undefined;
       const { data, images } = await readArtifact({
         ...args, build, workspace, homeDir, tools, signal: extra.signal,
+        dockerImage: deps.config.allowLocalCompile ? deps.config.dockerImage : undefined,
         remote: async (context, locate, signal) => {
           if (context.projectId !== project.projectId) throw new OverleafMcpError("INVALID_ARGS", "Invalid build context.");
           const web = await webFor(deps, project, profile);

@@ -11,6 +11,7 @@ const help = [
   "mcp-to-overleaf projects [--query TEXT] [--limit N] [--json] [--file-store]",
   "mcp-to-overleaf projects --bindings [--json]",
   "mcp-to-overleaf projects add ALIAS ID_OR_URL [--local-root DIR] [--sync-backend web|git|local]",
+  "    [--compile-target remote|latexmk|docker|tectonic]",
   "    [--review-policy warn|protect] [--default-root PATH] [--root PATH] [--include GLOB] [--exclude GLOB]",
   "mcp-to-overleaf projects remove ALIAS     Remove a local binding only.",
   "mcp-to-overleaf doctor [--project ALIAS_OR_ID_OR_URL] [--json] [--file-store]",

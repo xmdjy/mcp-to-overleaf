@@ -72,10 +72,12 @@ export function parseDiagnostics({ log, blg, aux, compilerOutput, pageLimit }: D
       if (!text) continue;
       const pages = text.match(/^Output written on .+?\((\d+) pages?\b/i);
       if (pages) pageCount = Number(pages[1]);
-      const opened = text.match(/^\((?:\.\/)?([^()]+?\.tex)(?:\s|$)/i);
+      const opened = text.match(/^\((?:\.\/)?([^()]+?\.(?:tex|latex|ltx))(?:\s|$)/i);
       if (opened) files.push(opened[1]);
       if (/^\)+$/.test(text)) files.splice(Math.max(0, files.length - text.length));
-      const location = text.match(/^(?:\.\/)?(.+?\.(?:tex|ltx|sty|cls|bbl)):(\d+):\s*(.+)$/i);
+      // Tectonic prefixes file-line messages with the diagnostic severity.
+      const location = text.replace(/^(?:warning|error):\s+/i, "")
+        .match(/^(?:\.\/)?(.+?\.(?:tex|latex|ltx|sty|cls|bbl)):(\d+):\s*(.+)$/i);
       const message = location?.[3] ?? text.replace(/^!\s*/, "");
       const file = location?.[1] ?? files.at(-1);
       const sourceLine = location?.[2] ?? message.match(/\b(?:input )?line (\d+)/i)?.[1];
@@ -104,7 +106,7 @@ export function parseDiagnostics({ log, blg, aux, compilerOutput, pageLimit }: D
           endLine: range?.[2] ? Number(range[2]) : undefined,
           amountPt: amount ? Number(amount[1]) : undefined,
         });
-      } else if (/^Package \S+ Warning:/i.test(message)) {
+      } else if (/^Package \S+ Warning:/i.test(message) || (location && /^warning:/i.test(text))) {
         add({ ...warning, code: "PACKAGE_WARNING" });
       } else if (blgError.test(message)) {
         add({ code: "BIBTEX_ERROR", severity: "error", message, file: message.match(/of file (.+)/i)?.[1], line });

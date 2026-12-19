@@ -163,10 +163,10 @@ describe("MCP discovery", () => {
     expect(probe).not.toHaveBeenCalled();
   });
 
-  it("renders missing credentials and deferred views as structured, actionable errors", async () => {
+  it("renders missing credentials and missing projects as structured, actionable errors", async () => {
     for (const [view, code] of [
       ["projects", "AUTH_REQUIRED"],
-      ["outline", "CAPABILITY_UNAVAILABLE"],
+      ["outline", "INVALID_ARGS"],
       ["diff", "INVALID_ARGS"],
     ]) {
       const result = await client.callTool({ name: "overleaf_inspect", arguments: { view } });
@@ -301,6 +301,44 @@ it("pins Git previews and refreshes to the mirror while keeping Web compile and 
   }
 }, 30000);
 
+it("selects the Git snapshot consistently before a workspace has a baseline", async () => {
+  const localRoot = join(home, "empty");
+  mkdirSync(localRoot);
+  const config = loadConfig({ OVERLEAF_MCP_HOME: join(home, "private"), OVERLEAF_MCP_ALLOWED_ROOTS: localRoot });
+  const state = new StateStore(config);
+  state.saveBinding({
+    alias: "git-paper", projectId, origin, localRoot: realpathSync(localRoot), workspaceId: "unused", profile: "lab",
+    syncBackend: "git", reviewPolicy: "warn", roots: [], include: [], exclude: [],
+  });
+  const credentials = new MemoryCredentialStore();
+  await credentials.set({ ...ref, mode: "git", token: "SECRET" });
+  const gitRemote = bareRemote(home, { "paper.tex": "\\documentclass{article}" });
+  const server = createMcpOverleafServer({ config, state, credentials, gitRemote, probeTool: async t => t === "git" });
+  const client = new Client({ name: "test", version: "1" });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await server.connect(a);
+  await client.connect(b);
+  const call = async (name: string, args: object) => {
+    const result = await client.callTool({ name: "overleaf_" + name, arguments: { project: "git-paper", ...args } });
+    return result.structuredContent;
+  };
+  try {
+    const paper = { backend: "git", root: "paper.tex" };
+    expect(await call("inspect", { view: "outline" })).toMatchObject(paper);
+    expect(await call("status", { refresh: true })).toMatchObject(paper);
+    const run = processRunner.runProcess;
+    vi.spyOn(processRunner, "runProcess").mockImplementation(async (tool, args, options) => {
+      if (tool !== "latexmk") return run(tool, args, options);
+      const out = args.find(a => a.startsWith("-outdir="))!.slice(8);
+      writeFileSync(join(out, "paper.pdf"), "%PDF-1.7");
+      return { code: 0, stdout: "", stderr: "" };
+    });
+    expect(await call("build", { target: "latexmk" })).toMatchObject({ ...paper, status: "success" });
+  } finally {
+    await client.close();
+  }
+}, 15000);
+
 it("sanitizes both error channels including nested details", () => {
   const result = formatErrorResult(
     new OverleafMcpError("PARTIAL_WRITE", "Cookie: foo=SECRET", {
@@ -332,6 +370,8 @@ it("supports CLI binding, listing and removal without touching the local manuscr
       "git",
       "--root",
       "main.tex",
+      "--compile-target",
+      "docker",
     ],
     env,
   );
@@ -344,6 +384,7 @@ it("supports CLI binding, listing and removal without touching the local manuscr
       syncBackend: "git",
       reviewPolicy: "protect",
       roots: ["main.tex"],
+      compileTarget: "docker",
     },
   ]);
   await runCli(["projects", "remove", "paper"], env);
@@ -441,6 +482,171 @@ describe("manuscript workflow over MCP", () => {
     return structuredContent!;
   }
   const pull = (action: string, args = {}) => call("pull", { action, ...args });
+
+  it("analyzes the verified Web root and then follows the edited workspace across all static views", async () => {
+    web.project.compiler = "xelatex";
+    web.main = "\\documentclass{article}\n\\section{First}\n\\input{second}";
+    web.second = "\\subsection{Body}\n\\label{sec:b}";
+    const outline = await call("inspect", { view: "outline" });
+    expect(outline).toMatchObject({
+      root: "main.tex", rootSource: "rootDoc", backend: "web", untrusted: true,
+      detection: { engine: "xelatex", source: "overleaf", evidence: expect.any(Array) },
+      sections: [{ title: "First", line: 2 }, { title: "Body", file: "second.tex" }],
+    });
+    expect(outline).not.toHaveProperty("commands");
+    const { localRoot, alias } = await pull("materialize");
+    const edit = "% !TeX program = lualatex\n\\section{New}\n\\ref{sec:missing}\\cite{good}\\bibliography{refs}";
+    writeFileSync(join(String(localRoot), "main.tex"), edit);
+    writeFileSync(join(String(localRoot), "refs.bib"), "@book{good,title={Book}}\n@book{extra,title={Shared}}");
+    const status = await call("status", {});
+    expect(status).toMatchObject({
+      root: "main.tex", rootSource: "rootDoc", detection: { engine: "lualatex", source: "magic" },
+    });
+    const requests = web.requests.length;
+    expect(await call("inspect", { view: "outline" })).toMatchObject({
+      backend: "local", root: "main.tex", detection: status.detection, sections: [{ title: "New" }],
+    });
+    expect(await call("inspect", { view: "references" })).toMatchObject({
+      citations: [{ key: "good" }], references: [{ key: "sec:missing" }],
+      entries: [{ key: "good" }, { key: "extra" }],
+    });
+    expect(await call("inspect", { view: "checks" })).toMatchObject({
+      checks: expect.arrayContaining([
+        expect.objectContaining({ key: "sec:missing", code: "UNDEFINED_REFERENCE", severity: "warning" }),
+        expect.objectContaining({ key: "extra", code: "UNUSED_BIB_ENTRY", severity: "info" }),
+      ]),
+    });
+    expect(web.requests).toHaveLength(requests);
+    state.saveBinding({ ...state.getBinding(String(alias))!, defaultRoot: "second.tex" });
+    expect(await call("inspect", { view: "outline" })).toMatchObject({ root: "second.tex", rootSource: "defaultRoot" });
+    expect(await call("inspect", { view: "outline", root: "main.tex" })).toMatchObject({ rootSource: "explicit" });
+    const build = await call("build", { target: "remote", allowDivergedRemote: true });
+    expect(build).toMatchObject({ root: "second.tex", rootSource: "defaultRoot", detection: { engine: "xelatex" } });
+    const request = web.requests.find(r => r.path.endsWith("/compile"))!;
+    expect(JSON.parse(String(request.body))).toMatchObject({ rootDoc_id: "d2", compiler: "xelatex" });
+  });
+
+  it("uses current project settings on refresh without mutating the last pull", async () => {
+    await pull("materialize");
+    web.project.compiler = "lualatex";
+    web.project.rootDoc_id = "d2";
+    web.liveMain = web.second;
+    expect(await call("status", { refresh: true })).toMatchObject({
+      root: "second.tex", detection: { engine: "lualatex", source: "overleaf" },
+    });
+    expect(await call("status", {})).toMatchObject({ root: "main.tex", detection: { engine: "pdflatex" } });
+  });
+
+  it("does not block analysis of the selected manuscript on an oversized unused appendix", async () => {
+    const { localRoot } = await pull("materialize");
+    writeFileSync(join(String(localRoot), "second.tex"), "x".repeat(2 * 1024 * 1024 + 1));
+    expect(await call("inspect", { view: "outline" })).toMatchObject({ root: "main.tex" });
+    expect(await call("inspect", { view: "outline", root: "second.tex" }))
+      .toMatchObject({ error: { code: "OUTPUT_LIMIT_EXCEEDED" } });
+  });
+
+  it("bounds static result bytes even when one small source yields many long keys", async () => {
+    const { localRoot } = await pull("materialize");
+    const key = "x".repeat(3700);
+    const path = join(String(localRoot), "main.tex");
+    const lines = Array.from({ length: 5 }, (_, i) => "\\input{part" + i + "}");
+    writeFileSync(path, lines.join("\n"));
+    for (let i = 0; i < 5; ++i) {
+      writeFileSync(join(String(localRoot), "part" + i + ".tex"), ("\\ref{" + key + "}\n").repeat(500));
+    }
+    const response = await call("inspect", { view: "checks" });
+    expect(response.truncated).toBe(true);
+    expect(Buffer.byteLength(JSON.stringify(response))).toBeLessThan(10 * 1024 * 1024);
+    expect(await call("inspect", { view: "checks", limit: 1 })).toMatchObject({
+      checks: [{ code: "UNDEFINED_REFERENCE", file: "part0.tex" }], truncated: true,
+    });
+  });
+
+  it("discloses ambiguous local roots without losing status and supports explicit selection offline", async () => {
+    state.saveBinding({
+      alias: "offline", projectId, origin, localRoot: realpathSync(allowed), workspaceId: "local",
+      syncBackend: "local", reviewPolicy: "warn", roots: [], profile: "offline", include: [], exclude: [],
+    });
+    for (const name of ["main.tex", "reply.tex"]) {
+      writeFileSync(join(allowed, name), "\\documentclass{article}\n\\usepackage{fontspec}");
+    }
+    const candidates = ["main.tex", "reply.tex"];
+    expect(await call("status", {})).toMatchObject({ rootError: { code: "AMBIGUOUS_ROOT" }, candidates });
+    expect(await call("status", { root: "reply.tex" })).toMatchObject({
+      root: "reply.tex", detection: { engine: "xelatex", source: "packages" },
+    });
+    const error = { code: "AMBIGUOUS_ROOT", details: { candidates } };
+    expect(await call("inspect", { view: "outline" })).toMatchObject({ error });
+    expect(await call("build", { target: "latexmk" })).toMatchObject({ error });
+    expect(await call("build", { root: "main.tex", target: "auto" })).toMatchObject({
+      error: { code: "NO_COMPATIBLE_COMPILER", nextAction: expect.any(String) },
+    });
+    expect(web.requests).toHaveLength(0);
+  });
+
+  it.each(["latexmk", "docker", "tectonic", "auto"])("builds local edits with %s and retains the source evidence", async target => {
+    const { localRoot } = await pull("materialize");
+    const edit = "% !TeX program = xelatex\n\\section{Revise}";
+    writeFileSync(join(String(localRoot), "main.tex"), edit);
+    probe.mockImplementation(async (tool: string) => tool === "latexmk");
+    const executions: string[] = [];
+    const requests = web.requests.length;
+    vi.spyOn(processRunner, "runProcess").mockImplementation(async (tool, args, options) => {
+      const ok = { code: 0, stdout: "v1", stderr: "" };
+      if (args.includes("--version") || args.includes("-v") && tool === "latexmk" || args[0] === "image") return ok;
+      executions.push(tool);
+      const source = tool === "docker" ? args.find(a => a.endsWith(":/src:ro"))!.slice(0, -8) : options!.cwd!;
+      expect(readFileSync(join(source, "main.tex"), "utf8")).toBe(edit);
+      const out = tool === "docker" ? args.find(a => a.endsWith(":/out:rw"))!.slice(0, -8)
+        : tool === "tectonic" ? args[args.indexOf("--outdir") + 1] : args.find(a => a.startsWith("-outdir="))!.slice(8);
+      writeFileSync(join(out, "main.pdf"), "%PDF-1.5");
+      writeFileSync(join(out, "main.log"), "Output written on main.pdf (2 pages, 999 bytes).");
+      return ok;
+    });
+    const progress = vi.fn();
+    const build = await call("build", { target }, progress);
+    const expected = target === "auto" ? "latexmk" : target;
+    expect(build).toMatchObject({
+      backend: "local", target: expected, root: "main.tex", status: "success", pageCount: 2,
+      detection: { engine: "xelatex", evidence: expect.any(Array) },
+    });
+    if (target === "tectonic") expect(build).toMatchObject({ purpose: "preview", compatibility: "unverified" });
+    expect(executions).toEqual([expected]);
+    expect(progress).toHaveBeenCalled();
+    expect(web.requests).toHaveLength(requests);
+    const artifact = () => call("artifact", { buildId: build.buildId, kind: "summary" });
+    expect(await artifact()).toMatchObject({ stale: false, detection: build.detection });
+    writeFileSync(join(String(localRoot), "main.tex"), "later");
+    expect(await artifact()).toMatchObject({ stale: true });
+  });
+
+  it("skips an unavailable preferred Docker image before starting an automatic build", async () => {
+    const { alias } = await pull("materialize");
+    state.saveBinding({ ...state.getBinding(String(alias))!, compileTarget: "docker" });
+    probe.mockImplementation(async (tool: string) => tool === "docker" || tool === "latexmk");
+    vi.spyOn(processRunner, "runProcess").mockImplementation(async (tool, args) => {
+      const ok = { code: 0, stdout: "", stderr: "" };
+      if (tool === "docker") {
+        expect(args[0]).toBe("image");
+        return { ...ok, code: 1 };
+      }
+      if (args.includes("--version")) return ok;
+      const out = args.find(a => a.startsWith("-outdir="))!.slice(8);
+      writeFileSync(join(out, "main.pdf"), "%PDF-1.5");
+      return ok;
+    });
+    expect(await call("build", { target: "auto" })).toMatchObject({ target: "latexmk", status: "success" });
+    expect(await call("build", { target: "docker" })).toMatchObject({ error: { code: "COMPILER_NOT_FOUND" } });
+  });
+
+  it("honors a configured remote compiler before local auto probes", async () => {
+    const { alias } = await pull("materialize");
+    state.saveBinding({ ...state.getBinding(String(alias))!, compileTarget: "remote" });
+    probe.mockImplementation(async () => true);
+    const run = vi.spyOn(processRunner, "runProcess").mockRejectedValue(new Error("unexpected local command"));
+    expect(await call("build", { target: "auto" })).toMatchObject({ target: "remote", status: "success" });
+    expect(run).not.toHaveBeenCalled();
+  });
 
   it("checks live Web review metadata for protected documents before modifying any files", async () => {
     const { localRoot, alias } = await pull("materialize");

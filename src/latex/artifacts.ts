@@ -7,7 +7,8 @@ import { OverleafMcpError } from "../overleaf/errors.js";
 import { ensurePrivateHome } from "../overleaf/profiles.js";
 import { readRegularFile, workspaceFile } from "../overleaf/snapshot.js";
 import type { BuildRecord, SourceSnapshot } from "../overleaf/types.js";
-import { runProcess } from "../utils/process-runner.js";
+import { inspectImageArgs, runContainer } from "./docker.js";
+import { compilerEnv, runProcess } from "../utils/process-runner.js";
 import { resolvePages, type PageOptions } from "./synctex.js";
 
 type BuildDirectory = Pick<BuildRecord, "buildId" | "buildDir">;
@@ -70,11 +71,12 @@ export function outputPdf(buildDir: string): string | undefined {
   return lstatSync(pdf, { throwIfNoEntry: false })?.size ? pdf : undefined;
 }
 
-interface ArtifactOptions extends Omit<PageOptions, "remoteContext" | "pdfPath"> {
+interface ArtifactOptions extends Omit<PageOptions, "remoteContext" | "pdfPath" | "docker"> {
   homeDir: string;
   build: BuildRecord;
   workspace?: SourceSnapshot;
   kind: "summary" | "log" | "pdf" | "pages";
+  dockerImage?: string;
   dpi?: number;
   logOffset?: number;
   logLimit?: number;
@@ -98,7 +100,10 @@ async function render(
   const { tools, dpi = 144, signal } = options;
   if (!Number.isSafeInteger(dpi) || dpi < 1 || dpi > 600) invalidArgs();
   const tool = tools?.pdftoppm ? "pdftoppm" : tools?.mutool ? "mutool" : undefined;
-  if (!tool || !pages.length) return [];
+  const image = !tool && tools?.docker && options.build.target === "docker" &&
+    options.dockerImage === JSON.parse(options.build.summaryJson).dockerImage ? options.dockerImage : undefined;
+  if ((!tool && !image) || !pages.length) return [];
+  const execute = options.runProcess ?? runProcess;
 
   // Bound the raster itself before applying the aggregate encoded PNG cap.
   // Poppler's -scale-to overrides DPI, so translate DPI using an A4 long edge.
@@ -108,29 +113,38 @@ async function render(
   const dir = await mkdtemp(join(options.build.buildDir, "render-"));
   const images: Image[] = [];
   let remaining = MAX_RENDER_BYTES;
+  let encodedBytes = 0;
   try {
+    if (image) {
+      const probe = await execute("docker", inspectImageArgs(image), {
+        env: compilerEnv(), signal, timeoutMs: 5000, maxOutputBytes: 65536,
+      });
+      if (probe.code !== 0) return [];
+    }
     for (const number of pages) {
       const page = String(number);
       const prefix = join(dir, "page-" + page);
       const file = prefix + ".png";
-      const args = tool === "pdftoppm"
-        ? ["-f", page, "-l", page, "-singlefile", "-png", "-scale-to", String(longEdge), pdf, prefix]
-        : ["draw", "-F", "png", "-r", String(dpi), "-w", String(maxEdge), "-h", String(maxEdge), "-o", file, pdf, page];
-      const result = await (options.runProcess ?? runProcess)(tool, args, {
-        cwd: dir,
-        timeoutMs: 30000,
-        maxOutputBytes: 65536,
-        signal,
-      });
+      const limits = { cwd: dir, signal, timeoutMs: 30000, maxOutputBytes: 65536 };
+      const poppler = ["-f", page, "-l", page, "-singlefile", "-png", "-scale-to", String(longEdge)];
+      const result = image
+        ? await runContainer(execute, image, { pdf }, dir, ["pdftoppm", ...poppler, "/input.pdf", "/out/page-" + page], limits)
+        : await execute(tool!, tool === "pdftoppm"
+          ? [...poppler, pdf, prefix]
+          : ["draw", "-F", "png", "-r", String(dpi), "-w", String(maxEdge), "-h", String(maxEdge), "-o", file, pdf, page],
+          { ...limits, env: compilerEnv() });
       if (result.code !== 0) return [];
       const bytes = await readRegularFile(file, remaining);
       if (!bytes.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex"))) return [];
       remaining -= bytes.length;
+      // Even an in-budget PNG can overflow the SDK's stdio buffer once encoded.
+      encodedBytes += 4 * Math.ceil(bytes.length / 3);
+      if (encodedBytes > MAX_RENDER_BYTES) return [];
       images.push({ type: "image", mimeType: "image/png", data: bytes.toString("base64") });
     }
     return images;
   } catch (error) {
-    if (error instanceof OverleafMcpError && error.code === "CAPABILITY_UNAVAILABLE") return [];
+    if (error instanceof OverleafMcpError && (error.code === "CAPABILITY_UNAVAILABLE" || error.code === "TIMEOUT")) return [];
     throw error;
   } finally {
     await rm(dir, { recursive: true, force: true });
@@ -178,7 +192,7 @@ export async function readArtifact(options: ArtifactOptions): Promise<{ data: Re
   if (!pdfPath) throw new OverleafMcpError("CAPABILITY_UNAVAILABLE", "This build has no output.pdf.");
   if (kind === "pdf") return result({ pdfPath });
   const remoteContext = build.remoteContextJson && JSON.parse(build.remoteContextJson);
-  const lookup = await resolvePages({ ...options, pdfPath, remoteContext });
+  const lookup = await resolvePages({ ...options, pdfPath, remoteContext, docker: build.target === "docker" });
   const images = await render(options, pdfPath, lookup.pages);
   return result({ pdfPath, ...lookup, ...(images.length ? {} : { renderFallback: "pdf_path" }) }, images);
 }

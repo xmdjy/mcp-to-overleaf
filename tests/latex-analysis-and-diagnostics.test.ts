@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
@@ -11,6 +11,275 @@ import { CompileRunner } from "../src/latex/compiler.js";
 import { readArtifact, pruneBuilds } from "../src/latex/artifacts.js";
 import { parseDiagnostics } from "../src/latex/diagnostics.js";
 import { parseSyncTeX, resolvePages } from "../src/latex/synctex.js";
+import { analyzeOutline } from "../src/latex/outline.js";
+import { analyzeReferences, parseBib } from "../src/latex/bibliography.js";
+import { detectEngine, selectRoot } from "../src/latex/detector.js";
+
+function paper(name: string) {
+  const dir = join(import.meta.dirname, "fixtures", "papers", name);
+  const files = new Map<string, string>();
+  for (const file of readdirSync(dir, { recursive: true, withFileTypes: true })) {
+    if (!file.isFile()) continue;
+    const path = join(file.parentPath, file.name);
+    files.set(path.slice(dir.length + 1).replaceAll("\\", "/"), readFileSync(path, "utf8"));
+  }
+  return files;
+}
+
+describe("static paper outline", () => {
+  it("interleaves input, include and subfile content in reading order with source locations", () => {
+    const outline = analyzeOutline(paper("multi-root-thesis"), "main.tex");
+    expect(outline.sections).toMatchObject([
+      { level: "chapter", title: "Field notes", file: "main.tex", line: 4, starred: false },
+      { level: "section", title: "Experimental \\emph{design}", file: "chapters/background.tex", line: 1 },
+      { level: "subsection", title: "Site selection", line: 2 },
+      { level: "section", starred: true, file: "chapters/results.tex", line: 1 },
+      { level: "subsection", starred: true, line: 2 },
+      { level: "subsubsection", starred: false, line: 3 },
+      { level: "subsubsection", starred: true, file: "chapters/discussion.tex", line: 3 },
+      { level: "chapter", starred: true, title: "Conclusions", file: "main.tex", line: 8 },
+    ]);
+    expect(outline.checks).toEqual([]);
+  });
+
+  it("ignores comments, escaped commands and literal examples while preserving escaped percent signs", () => {
+    const files = new Map([["main.tex", [
+      "% \\section{Comment} \\cite{ghost}",
+      "\\\\section{Escaped} \\\\% \\label{comment}",
+      "\\begin{verbatim}", "\\ref{ghost}\\section{Example}", "\\end{verbatim}",
+      "\\begin{minted}{tex}", "% !TeX program = xelatex", "\\input{bad}", "\\end{minted}",
+      "\\begin{lstlisting}\\usepackage{fontspec}\\end{lstlisting}",
+      "\\verb|\\cite{example}|",
+      "\\section% wrapped",
+      "{Coverage at 95\\%} 20\\% \\label{real}",
+      "\\section{unclosed",
+      "\\subsection{Recovery}",
+    ].join("\r\n")]]);
+    const outline = analyzeOutline(files, "main.tex");
+    expect(outline.sections).toMatchObject([{ title: "Coverage at 95\\%", line: 12 }, { title: "Recovery", line: 15 }]);
+    expect(detectEngine(outline)).toMatchObject({ engine: "pdflatex", source: "default" });
+    const refs = analyzeReferences(files, outline);
+    expect(refs.labels).toMatchObject([{ key: "real", line: 13 }]);
+    expect(refs.checks).toEqual([]);
+  });
+
+  it("resolves graphicspath and distinguishes missing assets from macro-dependent paths", () => {
+    const files = new Map([
+      ["main.tex", "\\graphicspath{{plots/}{figures/}}\\input body"],
+      ["body.tex", [
+        "\\includegraphics[width={2cm}]{plot}",
+        "\\includegraphics*{map.png}",
+        "\\includegraphics{missing.pdf}",
+        "\\includegraphics{\\base/name}",
+        "\\input{\\partname}",
+        "\\input{absent}",
+      ].join("\n")],
+      ["figures/plot.pdf", ""], ["plots/map.png", ""],
+    ]);
+    const outline = analyzeOutline(files, "main.tex");
+    expect(outline.graphicPaths).toEqual(["plots/", "figures/"]);
+    expect(outline.graphics).toMatchObject([
+      { path: "figures/plot.pdf", status: "resolved", file: "body.tex", line: 1 },
+      { path: "plots/map.png", status: "resolved", line: 2 },
+      { status: "missing", line: 3 },
+      { status: "unresolved", line: 4 },
+    ]);
+    expect(outline.checks).toMatchObject([
+      { code: "MISSING_FILE", line: 3 }, { code: "UNRESOLVED_PATH", line: 4 },
+      { code: "UNRESOLVED_PATH", line: 5 }, { code: "MISSING_FILE", line: 6 },
+    ]);
+  });
+
+  it("joins a continued argument across a comment without changing source line numbers", () => {
+    const files = new Map([
+      ["main.tex", "\\input{intro% explanation\n  duction}\n\\section{Results}"],
+      ["introduction.tex", "\\section{First part}"],
+    ]);
+    expect(analyzeOutline(files, "main.tex").sections).toMatchObject([
+      { title: "First part", line: 1 }, { title: "Results", line: 3 },
+    ]);
+  });
+
+  it("reports cycles and continues; caps traversal of deep or exponentially shared subgraphs", () => {
+    const cyclic = analyzeOutline(paper("cyclic-input"), "main.tex");
+    expect(cyclic.checks).toMatchObject([{ code: "INPUT_CYCLE", file: "part.tex", line: 2 }]);
+    expect(cyclic.sections.map(s => s.title)).toEqual(["Observations", "After the cycle"]);
+    const files = new Map<string, string>();
+    for (let i = 0; i < 100; i++) files.set(i + ".tex", ("\\input{" + (i + 1) + "}").repeat(2));
+    const bounded = analyzeOutline(files, "0.tex");
+    expect(bounded.checks).toContainEqual(expect.objectContaining({ code: "DEPTH_LIMIT" }));
+    expect(bounded.inputs.length).toBeLessThan(100);
+  });
+
+  it("bounds the search work of repeated graphicspath lookups in small inputs", () => {
+    const text = "\\graphicspath{" + "{figures/}".repeat(300) + "}\n" + "\\includegraphics{missing}".repeat(100);
+    expect(() => analyzeOutline(new Map([["main.tex", text]]), "main.tex"))
+      .toThrow(expect.objectContaining({ code: "OUTPUT_LIMIT_EXCEEDED" }));
+  });
+
+  it("bounds malformed commands and ignores an unfinished verb through the end of its line", () => {
+    const files = new Map([["main.tex", "\\verb|\\section{literal}\n\\section{Real}"]]);
+    expect(analyzeOutline(files, "main.tex").sections).toMatchObject([{ title: "Real", line: 2 }]);
+    files.set("main.tex", "\\ref ".repeat(30_000));
+    expect(() => analyzeOutline(files, "main.tex")).toThrow(expect.objectContaining({ code: "OUTPUT_LIMIT_EXCEEDED" }));
+  });
+
+  it("uses the directory of nested source files and marks dynamic graphics directories unresolved", () => {
+    const files = new Map([
+      ["paper/main.tex", "\\input{parts/review}"],
+      ["paper/parts/review.tex", "\\input{extra}\\graphicspath{{\\plotdir{year}/}}\\includegraphics{plot}"],
+      ["paper/parts/extra.tex", "\\includegraphics{../map.pdf}"],
+      ["paper/map.pdf", ""],
+    ]);
+    expect(analyzeOutline(files, "paper/main.tex").graphics).toMatchObject([
+      { path: "paper/map.pdf", status: "resolved" }, { status: "unresolved" },
+    ]);
+  });
+});
+
+describe("root and toolchain detection", () => {
+  it("prefers explicit, configured, then verified Overleaf paths and keeps ambiguous roots sorted", () => {
+    const files = paper("multi-root-thesis");
+    const defaults = { defaultRoot: "supplementary.tex", rootDoc: "main.tex" };
+    expect(selectRoot(files, { ...defaults, root: "rebuttal.tex" })).toMatchObject({ root: "rebuttal.tex", rootSource: "explicit" });
+    expect(selectRoot(files, defaults)).toMatchObject({ root: "supplementary.tex", rootSource: "defaultRoot" });
+    expect(selectRoot(files, { rootDoc: "main.tex" })).toMatchObject({ root: "main.tex", rootSource: "rootDoc" });
+    expect(() => selectRoot(files, { root: "absent.tex" })).toThrow(expect.objectContaining({ code: "INVALID_ARGS" }));
+    expect(() => selectRoot(files, { root: "../main.tex" })).toThrow(expect.objectContaining({ code: "INVALID_PATH" }));
+    expect(() => selectRoot(files)).toThrow(expect.objectContaining({
+      code: "AMBIGUOUS_ROOT", details: { candidates: ["main.tex", "rebuttal.tex", "supplementary.tex"] },
+    }));
+    files.delete("supplementary.tex");
+    files.delete("rebuttal.tex");
+    files.set("fragment.tex", "% \\documentclass{article}");
+    expect(selectRoot(files, { rootDoc: "stale.tex" })).toMatchObject({ root: "main.tex", rootSource: "inferred" });
+  });
+
+  it("detects a unique entry point without documentclass and keeps untrusted .rc files inert", () => {
+    const partial = new Map([["root.tex", "\\input{body}"], ["body.tex", "\\section{Area}"]]);
+    partial.set("figure.tex", "\\documentclass{standalone}\\begin{document}");
+    expect(selectRoot(partial).root).toBe("root.tex");
+    for (const name of ["minimal-paper", "overflowing-table", "unsafe-project"]) {
+      const files = paper(name);
+      expect(detectEngine(analyzeOutline(files, selectRoot(files).root))).toMatchObject({
+        engine: "pdflatex", source: "default", bibliography: "none", confidence: "low",
+      });
+    }
+  });
+
+  it.each(["root", "defaultRoot", "rootDoc"])("honors %s even when unrelated sources exceed the inference budget", key => {
+    const files = paper("minimal-paper");
+    files.set("unused.tex", "\\ref{x}".repeat(25_001));
+    expect(selectRoot(files, { [key]: "main.tex" }).root).toBe("main.tex");
+    files.set("unused.tex", "\\begin{table}".repeat(25_001));
+    expect(selectRoot(files, { [key]: "main.tex" }).root).toBe("main.tex");
+    expect(() => selectRoot(files)).toThrow(expect.objectContaining({ code: "OUTPUT_LIMIT_EXCEEDED" }));
+  });
+
+  it("prioritizes explicit choices and magic directives and gives bounded, specific evidence", () => {
+    const files = paper("xelatex-cjk");
+    const outline = analyzeOutline(files, "main.tex");
+    const detected = detectEngine(outline);
+    expect(detected).toMatchObject({ engine: "xelatex", source: "magic", confidence: "high" });
+    expect(detected.evidence.join(" ")).toMatch(/main\.tex:1.*xelatex/);
+    expect(detectEngine(outline, { engine: "lualatex" })).toMatchObject({ engine: "lualatex", source: "explicit" });
+    files.set("main.tex", "% !TeX program = LuaLaTeX private text\n\\usepackage{fontspec}");
+    const changed = detectEngine(analyzeOutline(files, "main.tex"));
+    expect(changed.engine).toBe("lualatex");
+    expect(changed.evidence.join(" ")).not.toContain("private text");
+  });
+
+  it.each(["fontspec", "unicode-math", "ctex"])("detects %s in included preambles", pkg => {
+    const files = new Map([["main.tex", "\\input{preamble}"], ["preamble.tex", "\\usepackage{amsmath," + pkg + "}"]]);
+    const outline = analyzeOutline(files, "main.tex");
+    expect(detectEngine(outline)).toMatchObject({ engine: "xelatex", source: "packages", confidence: "medium" });
+    expect(detectEngine(outline).evidence.join(" ")).toContain(pkg);
+    expect(detectEngine(outline, { compiler: "lualatex" })).toMatchObject({ engine: "lualatex", source: "overleaf" });
+    expect(detectEngine(outline, { compiler: "pdflatex" })).toMatchObject({ engine: "xelatex", source: "packages" });
+  });
+});
+
+describe("bibliography and cross-references", () => {
+  it("recovers .bib headers, skipping nested examples, comments, strings and preambles", () => {
+    const text = [
+      "% @article{fake,}",
+      "@comment{ @book{example,} }",
+      "@string{journal=\"Example\"}",
+      "@preamble{\"Header\"}",
+      "@article {alpha, title={An @book{example,} entry}}",
+      "@book(beta, title=\"Sample\") @book{gamma, title={Broken},",
+      "@misc{delta, year=2020} @misc{compact}",
+    ].join("\n");
+    expect(parseBib(text, "refs.bib")).toMatchObject([
+      { key: "alpha", type: "article", line: 5, file: "refs.bib" },
+      { key: "beta", line: 6 }, { key: "gamma", line: 6 }, { key: "delta", line: 7 }, { key: "compact", line: 7 },
+    ]);
+  });
+
+  it("tracks BibTeX with optional natbib arguments and unused shared entries as info only", () => {
+    const files = paper("bibtex");
+    const outline = analyzeOutline(files, "main.tex");
+    const detection = detectEngine(outline);
+    expect(detection.bibliography).toBe("bibtex");
+    expect(detection.evidence.join(" ")).toContain("bibliographystyle");
+    const refs = analyzeReferences(files, outline);
+    expect(refs.citations).toMatchObject([{ key: "lin2024", command: "citet" }, { key: "foo2025", command: "citep" }]);
+    expect(refs.resources).toMatchObject([{ path: "refs.bib" }, { path: "shared.bib" }]);
+    expect(refs.checks).toMatchObject([{ code: "UNUSED_BIB_ENTRY", severity: "info", key: "other", file: "shared.bib" }]);
+  });
+
+  it("understands biblatex backends, resource scoping and wildcard nocite", () => {
+    const files = paper("biblatex-biber");
+    files.set("unrelated.bib", "@book{lee, title=\"Unrelated\"}");
+    const outline = analyzeOutline(files, "main.tex");
+    const detection = detectEngine(outline);
+    expect(detection.bibliography).toBe("biber");
+    expect(detection.evidence.join(" ")).toContain("backend=biber");
+    const refs = analyzeReferences(files, outline);
+    expect(refs.citations.map(item => item.command)).toEqual(["textcite", "parencite", "autocite", "nocite"]);
+    expect(refs.entries).toHaveLength(3);
+    expect(refs.checks).toEqual([]);
+    files.set("main.tex", "\\usepackage[backend = bibtex]{biblatex}\\addbibresource{sources.bib}");
+    expect(detectEngine(analyzeOutline(files, "main.tex")).bibliography).toBe("bibtex");
+    files.set("main.tex", "\\usepackage[backend={bibtex}]{biblatex}");
+    expect(detectEngine(analyzeOutline(files, "main.tex")).bibliography).toBe("bibtex");
+  });
+
+  it("reports missing citations, duplicate keys, undefined refs and duplicate labels at source locations", () => {
+    const files = paper("missing-references");
+    expect(analyzeReferences(files, analyzeOutline(files, "main.tex")).checks).toEqual(expect.arrayContaining([
+      expect.objectContaining({ code: "UNDEFINED_CITATION", severity: "warning", key: "unknown", line: 4 }),
+      expect.objectContaining({ code: "DUPLICATE_BIB_KEY", severity: "warning", key: "known", file: "refs.bib", line: 2 }),
+      expect.objectContaining({ code: "UNDEFINED_REFERENCE", severity: "warning", key: "fig:missing", line: 4 }),
+      expect.objectContaining({ code: "UNUSED_BIB_ENTRY", severity: "info", key: "unused" }),
+    ]));
+    const labels = paper("duplicate-labels");
+    expect(analyzeReferences(labels, analyzeOutline(labels, "main.tex")).checks).toMatchObject([
+      { code: "MULTIPLY_DEFINED_LABEL", severity: "warning", key: "sec:site", file: "south.tex", line: 1 },
+    ]);
+  });
+
+  it("resolves forward, multiple and starred references and checks named nocite keys even with a wildcard", () => {
+    const files = new Map([["main.tex", [
+      "\\ref*{x} \\eqref{x} \\cref{x,y} \\Cref{x,z} \\autoref{x} \\pageref{x}",
+      "\\label{x}\\label{y}\\nocite{*,missing}\\bibliography{absent}",
+    ].join("\n")]]);
+    const refs = analyzeReferences(files, analyzeOutline(files, "main.tex"));
+    expect(refs.references.map(item => item.key)).toEqual(["x", "x", "x", "y", "x", "z", "x", "x"]);
+    expect(refs.checks.map(item => item.code).sort()).toEqual(["MISSING_FILE", "UNDEFINED_CITATION", "UNDEFINED_REFERENCE"]);
+  });
+
+  it("resolves inline bibitems and repeated resources once, retaining citation locations in child files", () => {
+    const files = new Map([
+      ["main.tex", "\\input{body}\\bibliography{one,one}\\bibitem[Local]{here}"],
+      ["body.tex", "\\cite{here,there}\n\\citep[see {note [2]}][p. 3]{unknown}"],
+      ["one.bib", "@ARTICLE{there,title={Review}}"],
+    ]);
+    expect(analyzeReferences(files, analyzeOutline(files, "main.tex")).checks).toMatchObject([
+      { code: "UNDEFINED_CITATION", key: "unknown", file: "body.tex", line: 2 },
+    ]);
+  });
+});
 
 describe("structured LaTeX diagnostics", () => {
   it("deduplicates log and terminal diagnostics, preserving keys, lines, layout and page limits", () => {

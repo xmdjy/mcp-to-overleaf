@@ -48,6 +48,7 @@ export interface ProjectBinding extends ProjectIdentity {
   syncBackend: SyncBackend;
   reviewPolicy: ReviewPolicy;
   defaultRoot?: string;
+  compileTarget?: CompileTarget;
   roots: string[];
   profile: string;
   include: string[];

@@ -169,7 +169,7 @@ async function pull(deps: ToolRuntimeDeps, project: Project, args: z.infer<typeo
   const data = { ...description, ...result, workspaceId: binding.workspaceId, alias: binding.alias, reconciled };
   try {
     deps.state.recordPull(binding, remote.root, verified.flatMap(c => c.remote ?? []),
-      verified.filter(c => !c.remote).map(c => c.path), reconciled);
+      verified.filter(c => !c.remote).map(c => c.path), reconciled, remote.compiler);
   } catch {
     throw new OverleafMcpError("PARTIAL_WRITE", "Could not record the new baseline after pull.", { details: data });
   }

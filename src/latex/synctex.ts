@@ -7,7 +7,7 @@ import { OverleafMcpError } from "../overleaf/errors.js";
 import { readRegularFile } from "../overleaf/snapshot.js";
 import type { LocalTool, RemoteBuildContext } from "../overleaf/types.js";
 import { validateProjectRelativePath } from "../utils/path-guard.js";
-import { runProcess } from "../utils/process-runner.js";
+import { compilerEnv, runProcess } from "../utils/process-runner.js";
 
 export interface SourceLocation {
   file: string;
@@ -17,6 +17,7 @@ export interface SourceLocation {
 
 export interface PageOptions {
   pdfPath: string;
+  docker?: boolean;
   locate?: SourceLocation;
   pages?: number[];
   maxPages?: number;
@@ -55,6 +56,7 @@ function lookupIndex(index: Buffer, locate: SourceLocation): number[] {
   let matchedPath: string | undefined;
   for (const [, tag, raw] of text.matchAll(/^Input:(\d+):(.+)$/gm)) {
     const path = posix.normalize(raw.replaceAll("\\", "/"));
+    if (path !== file && !(posix.isAbsolute(path) || /^[A-Za-z]:\//.test(path))) continue;
     if (path !== file && !path.endsWith("/" + file)) continue;
     if (matchedPath && matchedPath !== path) return [];
     matchedPath = path;
@@ -107,7 +109,14 @@ export async function resolvePages(options: PageOptions) {
     const cwd = dirname(pdfPath);
     const read = (name: string) => readRegularFile(join(cwd, name), MAX_ASSET_BYTES).catch(() => undefined);
     const gzip = await read("output.synctex.gz");
-    const index = gzip ? inflateIndex(gzip) : await read("output.synctex");
+    let index = gzip ? inflateIndex(gzip) : await read("output.synctex");
+    if (index && options.docker) {
+      // Rewrite only Input records in the disposable CLI copy, never the
+      // retained index. Use the same logical paths for the JS fallback.
+      const logical = index.toString("utf8").replace(/^(Input:\d+:)\/src\/(.+)$/gm,
+        (_, tag, path) => tag + posix.normalize(path));
+      index = Buffer.from(logical);
+    }
     checkCancellation(signal);
     if (tools?.synctex && index?.subarray(0, 16).toString().startsWith("SyncTeX Version:")) {
       // Give the CLI only the already-bounded plain index. It may otherwise
@@ -119,7 +128,7 @@ export async function resolvePages(options: PageOptions) {
         await writeFile(join(temp, "output.synctex"), index, { mode: 0o600, flag: "wx" });
         const args = ["view", "-i", [line, column, file].join(":"), "-o", copy];
         const output = await (options.runProcess ?? runProcess)("synctex", args, {
-          cwd: temp,
+          cwd: temp, env: compilerEnv(),
           signal,
           timeoutMs: 10000,
           maxOutputBytes: 65536,

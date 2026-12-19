@@ -1,4 +1,5 @@
 import { spawn } from "cross-spawn";
+import { delimiter, isAbsolute } from "node:path";
 import { KILL_GRACE_MS, MAX_LOG_BYTES } from "../config.js";
 import { OverleafMcpError } from "../overleaf/errors.js";
 
@@ -34,11 +35,29 @@ export function sanitizedEnv(overrides: NodeJS.ProcessEnv = {}): NodeJS.ProcessE
     const value = overrides[key] ?? process.env[key];
     if (value !== undefined) env[key] = value;
   }
+  // Only the restrictive settings requested by compilerEnv may cross this
+  // second allowlist. Never inherit TeX policy from the calling shell.
+  for (const key of ["openin_any", "openout_any"]) {
+    if (overrides[key] === "p") env[key] = "p";
+  }
   // The Linux secret service needs the caller's session bus. Never inherit
   // session variables automatically for other commands, particularly compilers.
   for (const key of ["DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR"]) {
     if (overrides[key]) env[key] = overrides[key];
   }
+  return env;
+}
+
+/** A compiler runs inside an untrusted source tree. Empty and relative PATH
+ * entries would search that tree for the engine, BibTeX or helper programs. */
+export function compilerEnv(): NodeJS.ProcessEnv {
+  const env = sanitizedEnv();
+  const absolute = (env.PATH ?? "").split(delimiter).filter(dir => isAbsolute(dir.replace(/^"(.*)"$/, "$1")));
+  // An empty PATH can mean the current directory. A regular file cannot be
+  // searched as a directory, and process.execPath is absolute on every host.
+  env.PATH = absolute.join(delimiter) || process.execPath;
+  env.openin_any = "p";
+  env.openout_any = "p";
   return env;
 }
 

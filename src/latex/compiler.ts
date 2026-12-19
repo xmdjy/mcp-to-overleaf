@@ -1,11 +1,14 @@
-import { readdir } from "node:fs/promises";
-import { MAX_LOG_BYTES, type Config } from "../config.js";
+import { mkdir, readdir, rm, writeFile } from "node:fs/promises";
+import { join, posix, sep } from "node:path";
+import { MAX_ASSET_BYTES, MAX_LOG_BYTES, type Config } from "../config.js";
 import { OverleafMcpError } from "../overleaf/errors.js";
-import { readRegularFile, sha256, workspaceFile } from "../overleaf/snapshot.js";
+import { readBlob, readRegularFile, sha256, workspaceFile } from "../overleaf/snapshot.js";
 import type { StateStore } from "../overleaf/state-store.js";
-import type { CompileTarget, RemoteBuildContext, SourceSnapshot } from "../overleaf/types.js";
+import type { CompileTarget, LocalTool, RemoteBuildContext, SourceSnapshot } from "../overleaf/types.js";
 import { validateProjectRelativePath } from "../utils/path-guard.js";
+import { compilerEnv, runProcess } from "../utils/process-runner.js";
 import { createBuildDirectory, outputPdf, pruneBuilds, writeSummary } from "./artifacts.js";
+import { inspectImageArgs, runContainer } from "./docker.js";
 import { parseDiagnostics } from "./diagnostics.js";
 
 export interface RawBuildResult {
@@ -24,19 +27,80 @@ export type CompileAdapter = (args: {
   signal?: AbortSignal;
 }) => Promise<RawBuildResult>;
 
-export interface CompileRequest {
+interface TargetOptions {
+  target?: CompileTarget | "auto";
+  defaultTarget?: CompileTarget;
+  engine: string;
+  bibliography?: string;
+  remoteAvailable?: boolean | (() => Promise<boolean>);
+  tools?: Partial<Record<LocalTool, boolean>>;
+  signal?: AbortSignal;
+}
+
+export interface CompileRequest extends TargetOptions {
   snapshot: SourceSnapshot;
   localDiverged: boolean;
   allowDivergedRemote?: boolean;
-  target?: CompileTarget | "auto";
   root: string;
-  engine: string;
+  rootSource?: string;
+  candidates?: string[];
+  candidatesTruncated?: boolean;
+  detection?: object;
   profile?: string;
   workspaceId?: string;
   pageLimit?: number;
   timeoutSec?: number;
-  signal?: AbortSignal;
-  remote: CompileAdapter;
+  progress?: (message: string) => Promise<void>;
+  remote?: CompileAdapter;
+}
+
+type LocalTarget = Exclude<CompileTarget, "remote">;
+
+function engineName(engine: string) {
+  if (engine === "auto") return "pdflatex";
+  if (engine === "pdflatex" || engine === "xelatex" || engine === "lualatex") return engine;
+  throw new OverleafMcpError("INVALID_ARGS", "Invalid TeX engine.");
+}
+
+function latexmkArgs(root: string, engine: string, out: string, shellEscape: boolean) {
+  const mode = { pdflatex: "-pdf", xelatex: "-xelatex", lualatex: "-lualatex" }[engineName(engine)];
+  return [
+    "-norc", mode, "-synctex=1", "-recorder", "-interaction=nonstopmode", "-file-line-error",
+    shellEscape ? "-shell-escape" : "-no-shell-escape", "-outdir=" + out, "./" + root,
+  ];
+}
+
+async function stageSnapshot(homeDir: string, src: string, snapshot: SourceSnapshot, signal: AbortSignal) {
+  await mkdir(src, { mode: 0o700 });
+  for (const entry of snapshot.entries) {
+    if (signal.aborted) cancelled();
+    const bytes = await readBlob(homeDir, entry.sha256);
+    await writeFile(workspaceFile(src, entry.path, true), bytes, { flag: "wx", mode: 0o600 });
+  }
+}
+
+// Copy only the expected, bounded regular files. In particular, a malicious
+// output symlink must never turn the server into an arbitrary file reader.
+async function collectOutputs(out: string, buildDir: string, root: string, consoleOutput: string) {
+  const files = new Set(await readdir(out));
+  const stem = posix.parse(root).name;
+  for (const ext of ["pdf", "log", "synctex", "synctex.gz", "blg", "aux"]) {
+    const name = stem + "." + ext;
+    const dest = join(buildDir, "output." + ext);
+    if (files.has(name)) {
+      const cap = ext === "pdf" || ext.startsWith("synctex") ? MAX_ASSET_BYTES : MAX_LOG_BYTES;
+      const bytes = await readRegularFile(workspaceFile(out, name), cap);
+      await writeFile(dest, bytes, { mode: 0o600, flag: "wx" });
+    } else if (ext === "log" && consoleOutput) {
+      await writeFile(dest, consoleOutput, { mode: 0o600, flag: "wx" });
+    }
+  }
+}
+
+export function noCompiler(): never {
+  throw new OverleafMcpError("NO_COMPATIBLE_COMPILER", "No compatible compiler is available.", {
+    nextAction: "Install latexmk with a matching TeX engine, prepare a local TeX Live Docker image, or authenticate with auth --mode web.",
+  });
 }
 
 async function readLogs(buildDir: string) {
@@ -79,19 +143,127 @@ function toolchain(raw: RawBuildResult, log: string, requested: string) {
 
 export class CompileRunner {
   constructor(
-    private readonly config: Pick<Config, "homeDir" | "timeoutSec">,
+    private readonly config: Pick<Config, "homeDir" | "timeoutSec" | "allowLocalCompile" | "allowShellEscape" | "dockerImage">,
     private readonly state: Pick<StateStore, "saveBuild">,
+    private readonly processRunner?: typeof runProcess,
   ) {}
+
+  private async probe(command: string, args: string[], signal?: AbortSignal) {
+    try {
+      const result = await (this.processRunner ?? runProcess)(command, args, {
+        env: compilerEnv(), timeoutMs: 5000, maxOutputBytes: 65536, signal,
+      });
+      return result.code === 0;
+    } catch (error) {
+      if (signal?.aborted) cancelled();
+      if (error instanceof OverleafMcpError && error.code !== "CANCELLED") return false;
+      throw error;
+    }
+  }
+
+  private imageAvailable(signal?: AbortSignal) {
+    return this.probe("docker", inspectImageArgs(this.config.dockerImage), signal);
+  }
+
+  /** Choose once, before any compiler is invoked. A LaTeX error is a build
+   * result and never an invitation to retry against a different source. */
+  async resolveTarget(options: TargetOptions): Promise<CompileTarget> {
+    const { target, defaultTarget, engine, bibliography, tools, signal, remoteAvailable } = options;
+    if (signal?.aborted) cancelled();
+    if (target && target !== "auto") {
+      if (target !== "remote" && !this.config.allowLocalCompile) {
+        throw new OverleafMcpError("POLICY_DENIED", "Local compilation is disabled by OVERLEAF_MCP_ALLOW_LOCAL_COMPILE.");
+      }
+      return target;
+    }
+    const order: CompileTarget[] = ["latexmk", "docker", "tectonic", "remote"];
+    if (defaultTarget) order.unshift(defaultTarget);
+    for (const candidate of new Set(order)) {
+      if (candidate === "remote") {
+        if (typeof remoteAvailable === "function" ? await remoteAvailable() : remoteAvailable) return candidate;
+        continue;
+      }
+      if (!this.config.allowLocalCompile || tools?.[candidate] === false) continue;
+      if (candidate === "latexmk") {
+        if (!tools?.latexmk && !(await this.probe("latexmk", ["-norc", "-v"], signal))) continue;
+        if (!(await this.probe(engineName(engine), ["--version"], signal))) continue;
+        if ((bibliography === "biber" || bibliography === "bibtex") &&
+          !(await this.probe(bibliography, ["--version"], signal))) continue;
+        return candidate;
+      }
+      if (candidate === "docker" && await this.imageAvailable(signal)) return candidate;
+      if (candidate === "tectonic" && (candidate === defaultTarget || (engine === "xelatex" && bibliography !== "biber")) &&
+        (tools?.tectonic || await this.probe("tectonic", ["--version"], signal))) return candidate;
+    }
+    noCompiler();
+  }
+
+  private async compileLocal(
+    target: LocalTarget, request: CompileRequest, root: string, buildDir: string, signal: AbortSignal,
+  ): Promise<RawBuildResult> {
+    const { engine, snapshot } = request;
+    const { dockerImage, homeDir, allowShellEscape } = this.config;
+    // latexmk builds downstream commands of its own. Keep shell metacharacters
+    // out of its input filename even though we never use a shell to start it.
+    if (!snapshot.entries.some(entry => entry.path === root) || !/^[\p{L}\p{N}\p{M} ./_-]+\.(?:tex|ltx|latex)$/iu.test(root)) {
+      throw new OverleafMcpError("INVALID_ARGS", "Choose a TeX root in the snapshot without shell metacharacters.");
+    }
+    if (target === "docker" && !(await this.imageAvailable(signal))) {
+      throw new OverleafMcpError("COMPILER_NOT_FOUND", "The configured Docker image is unavailable locally.", {
+        nextAction: "Start Docker and run docker pull " + dockerImage + " before retrying.",
+      });
+    }
+    // Windows searches the working directory before PATH for executables.
+    if (target !== "docker" && process.platform === "win32" &&
+        snapshot.entries.some(e => /^[^/]+\.(exe|cmd|com|bat|dll)$/i.test(e.path))) {
+      throw new OverleafMcpError("POLICY_DENIED", "Remove project executables from the source root or use Docker.");
+    }
+    const src = join(buildDir, "src");
+    const out = join(buildDir, "out");
+    await stageSnapshot(homeDir, src, snapshot, signal);
+    await mkdir(out, { mode: 0o700 });
+    const args = target === "tectonic"
+      ? ["--synctex", "--keep-logs", "--untrusted", "--outdir", out, "./" + root]
+      : latexmkArgs(root, engine, target === "docker" ? "/out" : out, allowShellEscape === true);
+    const execute = this.processRunner ?? runProcess;
+    await request.progress?.("Compiling the source snapshot with " + target);
+    if (signal.aborted) cancelled();
+    let result;
+    try {
+      const timeoutMs = 1000 * (request.timeoutSec ?? this.config.timeoutSec);
+      result = target === "docker"
+        ? await runContainer(execute, dockerImage, { source: src }, out, ["latexmk", ...args], { cwd: buildDir, signal, timeoutMs })
+        : await execute(target, args, { env: compilerEnv(), cwd: src, signal, timeoutMs });
+    } catch (error) {
+      if (error instanceof OverleafMcpError && error.code === "CAPABILITY_UNAVAILABLE") {
+        throw new OverleafMcpError("COMPILER_NOT_FOUND", "Could not start " + target + ".", {
+          nextAction: "Install " + target + " on PATH or choose another compile target.",
+        });
+      }
+      throw error;
+    }
+    if (signal.aborted) cancelled();
+    const compilerOutput = [result.stdout, result.stderr].filter(Boolean).join("\n");
+    await collectOutputs(out, buildDir, root, compilerOutput);
+    await rm(src, { recursive: true, force: true });
+    await rm(out, { recursive: true, force: true });
+    return {
+      status: result.code === 0 && outputPdf(buildDir) ? "success" : "error",
+      engine: target === "tectonic" ? "tectonic" : undefined,
+      sourceVerification: "matched",
+      compilerOutput,
+    };
+  }
 
   async run(request: CompileRequest) {
     const { snapshot, localDiverged, pageLimit, profile, workspaceId, signal } = request;
     const { homeDir } = this.config;
     if (signal?.aborted) cancelled();
-    const target = !request.target || request.target === "auto" ? "remote" : request.target;
-    if (target !== "remote") {
-      throw new OverleafMcpError("NO_COMPATIBLE_COMPILER", "The requested compile target is unavailable.");
-    }
-    if (localDiverged && !request.allowDivergedRemote) {
+    const target = await this.resolveTarget({
+      ...request, target: request.target ?? (request.remote && !request.defaultTarget ? "remote" : "auto"),
+      remoteAvailable: request.remoteAvailable ?? !!request.remote,
+    });
+    if (target === "remote" && localDiverged && !request.allowDivergedRemote) {
       throw new OverleafMcpError("LOCAL_DIVERGED", "A remote build would omit unpublished workspace edits.", {
         nextAction: "Review the diff or set allowDivergedRemote to compile only the remote snapshot.",
       });
@@ -102,17 +274,42 @@ export class CompileRunner {
     const directory = await createBuildDirectory(homeDir);
     const { buildId, buildDir } = directory;
     try {
-      const raw = await request.remote({ buildDir, root, engine: request.engine, signal: buildSignal });
+      const raw = target === "remote"
+        ? await (request.remote ?? noCompiler)({ buildDir, root, engine: request.engine, signal: buildSignal })
+        : await this.compileLocal(target, request, root, buildDir, buildSignal);
       if (buildSignal.aborted) cancelled();
       const logs = await readLogs(buildDir);
       const { engine, compilerVersion } = toolchain(raw, logs.log, request.engine);
       const buildIdentityHash = sha256(JSON.stringify([snapshot.manifestHash, root, engine, compilerVersion, target]));
-      const analysis = parseDiagnostics({ ...logs, compilerOutput: raw.compilerOutput, pageLimit });
+      const prefix = join(buildDir, "src") + sep;
+      function logicalPaths(text: string) {
+        if (target === "remote") return text;
+        if (target === "docker") return text.replace(/(^|[\s("'`])\/src\//gm, "$1");
+        return text.replaceAll(prefix, "").replaceAll(prefix.replaceAll("\\", "/"), "");
+      }
+      const analysis = parseDiagnostics({
+        log: logicalPaths(logs.log), blg: logicalPaths(logs.blg), aux: logs.aux,
+        compilerOutput: logicalPaths(raw.compilerOutput ?? ""), pageLimit,
+      });
+      if (target !== "remote") {
+        for (const item of analysis.diagnostics) {
+          if (item.file) item.file = item.file.replaceAll("\\", "/");
+        }
+      }
       const details = {
         buildId, snapshotId: snapshot.snapshotId, buildIdentityHash, root, target, engine, status: raw.status,
       } as const;
       const { sourceVerification } = raw;
-      const summary = { ...details, compilerVersion, sourceVerification, localDiverged, pdfPath: outputPdf(buildDir), ...analysis };
+      const preview = target === "tectonic" ? {
+        purpose: "preview", compatibility: "unverified",
+        compatibilityWarning: "Tectonic is a XeTeX-based preview. Compatibility with " + request.engine + " is unverified.",
+      } : {};
+      const dockerImage = target === "docker" ? this.config.dockerImage : undefined;
+      const { detection, rootSource, candidates, candidatesTruncated } = request;
+      const summary = {
+        ...details, backend: snapshot.backend, compilerVersion, sourceVerification, localDiverged, pdfPath: outputPdf(buildDir),
+        ...analysis, ...preview, dockerImage, detection, rootSource, candidates, candidatesTruncated,
+      };
       await writeSummary(buildDir, summary);
       if (buildSignal.aborted) cancelled();
 
@@ -122,7 +319,9 @@ export class CompileRunner {
         ...details,
         projectKey: snapshot.projectKey,
         buildDir,
-        summaryJson: JSON.stringify({ profile, workspaceId, sourceVerification, errors, warnings, pageCount, pageLimit, localDiverged }),
+        summaryJson: JSON.stringify({
+          profile, workspaceId, sourceVerification, errors, warnings, pageCount, pageLimit, localDiverged, dockerImage,
+        }),
         remoteContextJson: raw.remoteContext && JSON.stringify(raw.remoteContext),
       });
       await pruneBuilds(homeDir, expired);

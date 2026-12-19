@@ -1,9 +1,12 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { CompileRunner } from "../latex/compiler.js";
+import { CompileRunner, noCompiler, type CompileAdapter } from "../latex/compiler.js";
 import { OverleafMcpError } from "../overleaf/errors.js";
 import { validateProjectRelativePath } from "../utils/path-guard.js";
-import { bindingFor, compareSources, projectFor, webFor } from "./project.js";
+import { createSnapshot } from "../overleaf/snapshot.js";
+import type { ProjectBinding, SourceSnapshot } from "../overleaf/types.js";
+import { analyzeManuscript } from "./manuscript.js";
+import { bindingFor, compareSources, gitFor, projectFor, scanLocal, webFor, workspaceInfo } from "./project.js";
 import { actionAnnotations, buildProgressHandler, formatErrorResult, formatSuccessResult, type ToolRuntimeDeps } from "./shared.js";
 
 const buildSchema = z.object({
@@ -20,64 +23,136 @@ const buildSchema = z.object({
   pageLimit: z.number().int().positive().optional(),
 }).strict("Unrecognized build arguments.");
 
+type BuildArgs = z.infer<typeof buildSchema>;
+
+async function remoteSource(deps: ToolRuntimeDeps, binding: ProjectBinding, signal: AbortSignal, args: BuildArgs) {
+  const web = await webFor(deps, binding, binding.profile);
+  const selected = args.root ?? binding.defaultRoot;
+  const { remote, localDiverged } = await compareSources(deps, binding, web, signal, {
+    verifyIfPresent: selected ? [validateProjectRelativePath(selected)] : [],
+  });
+  const compile: CompileAdapter = async options => {
+    const { root } = options;
+    const rootDocId = remote.entries.find(e => e.path === root)?.docId;
+    if (!rootDocId) throw new OverleafMcpError("INVALID_ARGS", "The requested root is not a remote source document.");
+    const raw = await web.compile(binding.projectId, { ...options, rootDocId });
+    // Web compile has no source-revision pin. Keep the outputs even on a race.
+    try {
+      const after = await web.snapshot(binding.projectId, {
+        policy: binding, verifyPaths: [root], signal: options.signal,
+      });
+      const matched = after.snapshotId === remote.snapshotId &&
+        after.historyVersion === remote.historyVersion && after.compiler === remote.compiler &&
+        after.entries.find(e => e.path === root)?.docId === rootDocId;
+      raw.sourceVerification = matched ? "matched" : "changed";
+    } catch (error) {
+      if (options.signal?.aborted) throw error;
+      raw.sourceVerification = error instanceof OverleafMcpError && error.code === "STALE_BASE"
+        ? "changed" : "unverified";
+    }
+    return raw;
+  };
+  return { snapshot: remote, localDiverged, remote: compile };
+}
+
+interface BuildSource {
+  snapshot: SourceSnapshot;
+  localDiverged: boolean;
+  remote?: CompileAdapter;
+  workspace?: { rootDoc?: string; compiler?: string };
+}
+
+async function workspaceSource(deps: ToolRuntimeDeps, binding: ProjectBinding, signal: AbortSignal): Promise<BuildSource | undefined> {
+  const info = workspaceInfo(deps, binding);
+  if (info.useWorkspace) {
+    const snapshot = await scanLocal(deps, info, true);
+    const base = createSnapshot(info.key, binding.syncBackend, info.base);
+    return {
+      snapshot, localDiverged: info.associated && snapshot.snapshotId !== base.snapshotId,
+      workspace: { rootDoc: info.rootDoc, compiler: info.compiler },
+    };
+  }
+  if (binding.syncBackend === "local" || info.associated) {
+    throw new OverleafMcpError("INVALID_PATH", "The bound workspace is missing. Restore it before a local build.");
+  }
+  if (binding.syncBackend === "git") {
+    const snapshot = await (await gitFor(deps, binding)).snapshot(binding, signal);
+    return { snapshot, localDiverged: false };
+  }
+}
+
+// Decide once, before execution. If auto selects Overleaf, re-analyze the
+// actual remote source and enforce divergence policy on that same snapshot.
+async function prepareBuild(
+  deps: ToolRuntimeDeps, runner: CompileRunner, binding: ProjectBinding, args: BuildArgs, signal: AbortSignal,
+) {
+  const explicit = args.target && args.target !== "auto" ? args.target : undefined;
+  if (explicit && explicit !== "remote" && !deps.config.allowLocalCompile) {
+    throw new OverleafMcpError("POLICY_DENIED", "Local compilation is disabled.");
+  }
+  const analyze = async (source: BuildSource) => {
+    const { manuscript } = await analyzeManuscript(deps.config.homeDir, source.snapshot, {
+      workspace: source.workspace, defaultRoot: binding.defaultRoot, root: args.root, engine: args.engine, signal,
+    });
+    return { source, manuscript };
+  };
+  let pending: Promise<BuildSource | undefined> | undefined;
+  function remote() {
+    return pending ??= remoteSource(deps, binding, signal, args).catch(error => {
+      if (!explicit && error instanceof OverleafMcpError && ["AUTH_REQUIRED", "AUTH_EXPIRED"].includes(error.code)) {
+        return undefined;
+      }
+      throw error;
+    });
+  }
+  if ((explicit ?? binding.compileTarget) === "remote") {
+    const source = await remote();
+    if (source) return { ...await analyze(source), target: "remote" as const };
+  }
+
+  const tools = !explicit && deps.config.allowLocalCompile ? await deps.capabilities.localStatus?.() : undefined;
+  const local = deps.config.allowLocalCompile && (!tools || tools.latexmk || tools.docker || tools.tectonic);
+  const workspace = local ? await workspaceSource(deps, binding, signal) : undefined;
+  const initial = await analyze(workspace ?? await remote() ?? noCompiler());
+  const { engine, bibliography } = initial.manuscript.detection;
+  const target = explicit ?? await runner.resolveTarget({
+    target: "auto", defaultTarget: binding.compileTarget, tools, engine, bibliography, signal,
+    remoteAvailable: async () => !!await remote(),
+  });
+  const prepared = target === "remote" && workspace ? await analyze(await remote() ?? noCompiler()) : initial;
+  return { ...prepared, target };
+}
+
 export function registerBuild(server: McpServer, deps: ToolRuntimeDeps) {
-  const runner = new CompileRunner(deps.config, deps.state);
   server.registerTool("overleaf_build", {
-    description: "Compile on Overleaf and retain diagnostics and artifacts. Local edits are never uploaded.",
+    description: "Compile a snapshot with latexmk, Docker, Tectonic preview or Overleaf. Remote builds omit unpublished edits.",
     annotations: actionAnnotations,
     inputSchema: buildSchema,
   }, async (args, extra) => {
     try {
-      if (args.target && args.target !== "remote" && args.target !== "auto") {
-        throw new OverleafMcpError("NO_COMPATIBLE_COMPILER", "Only remote compilation is available.");
-      }
       const project = await projectFor(deps, args.project);
       const release = deps.state.acquireProjectLock(project);
       try {
+        const runner = new CompileRunner(deps.config, deps.state);
         const progress = buildProgressHandler(extra);
-        await progress(0, 2, "Checking the remote source and unpublished edits");
-        // Compiling via the Web does not change the binding's sync backend.
+        await progress(0, 3, "Checking source and compiler availability");
         const binding = project.binding ?? bindingFor(deps, project);
-        const web = await webFor(deps, project);
-        const { remote, localDiverged } = await compareSources(deps, binding, web, extra.signal);
-        const candidates = remote.entries.filter(e => e.kind === "doc" && /\.tex$/i.test(e.path));
-        const requested = args.root ?? binding.defaultRoot ?? remote.root;
-        const root = requested ? validateProjectRelativePath(requested) : candidates.length === 1 ? candidates[0].path : undefined;
-        if (!root) throw new OverleafMcpError("AMBIGUOUS_ROOT", "Specify the main document with root.");
-        const rootDocId = remote.entries.find(e => e.path === root)?.docId;
-        if (!rootDocId) throw new OverleafMcpError("INVALID_ARGS", "The requested root is not a remote source document.");
-        const engine = args.engine && args.engine !== "auto" ? args.engine : remote.compiler ?? "pdflatex";
-
+        const { source, manuscript, target } = await prepareBuild(deps, runner, binding, args, extra.signal);
+        await progress(1, 3, "Compiling " + manuscript.root + " with " + target);
         const summary = await runner.run({
-          snapshot: remote, root, engine, profile: binding.profile, workspaceId: binding.workspaceId, localDiverged,
-          target: args.target, allowDivergedRemote: args.allowDivergedRemote, pageLimit: args.pageLimit,
-          signal: extra.signal, timeoutSec: args.timeoutSec,
-          remote: async options => {
-            await progress(1, 2, "Compiling on Overleaf");
-            const raw = await web.compile(project.projectId, { ...options, rootDocId });
-            // Web compile has no source-revision pin. Keep the exact outputs, but
-            // do not claim that the preflight snapshot is current after a race.
-            try {
-              const after = await web.snapshot(project.projectId, {
-                policy: binding, verifyPaths: [root], signal: options.signal,
-              });
-              const matched = after.snapshotId === remote.snapshotId &&
-                after.historyVersion === remote.historyVersion && after.compiler === remote.compiler &&
-                after.entries.find(e => e.path === root)?.docId === rootDocId;
-              raw.sourceVerification = matched ? "matched" : "changed";
-            } catch (error) {
-              if (options.signal?.aborted) throw error;
-              raw.sourceVerification = error instanceof OverleafMcpError && error.code === "STALE_BASE"
-                ? "changed" : "unverified";
-            }
-            return raw;
-          },
+          ...manuscript, target, snapshot: source.snapshot, localDiverged: source.localDiverged,
+          engine: manuscript.detection.engine, bibliography: manuscript.detection.bibliography,
+          profile: binding.profile, workspaceId: binding.workspaceId, allowDivergedRemote: args.allowDivergedRemote,
+          pageLimit: args.pageLimit, signal: extra.signal, timeoutSec: args.timeoutSec,
+          remote: source.remote, progress: message => progress(2, 3, message),
         });
-        await progress(2, 2, "Build diagnostics and artifacts saved");
-        const notice = (localDiverged ? " Unpublished local edits were omitted." : "") +
-          (summary.sourceVerification === "matched" ? "" : " The remote source could not be confirmed unchanged.");
+        await progress(3, 3, "Build diagnostics and artifacts saved");
+        const notice = target === "remote"
+          ? (source.localDiverged ? " Unpublished local edits were omitted." : "") +
+            (summary.sourceVerification === "matched" ? "" : " The remote source could not be confirmed unchanged.")
+          : summary.compatibilityWarning ? " " + summary.compatibilityWarning : "";
         return formatSuccessResult(
-          `**Remote build ${summary.status}** · ${summary.errors} errors, ${summary.warnings} warnings. Build \`${summary.buildId}\`.${notice}`,
+          `**${target} build ${summary.status}** · ${summary.errors} errors, ${summary.warnings} warnings. Build \`${summary.buildId}\`.${notice}`,
           { ...summary, projectId: project.projectId, untrusted: true },
         );
       } finally {

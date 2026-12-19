@@ -1,0 +1,9 @@
+\documentclass{article}
+\usepackage[style=authoryear,backend=biber]{biblatex}
+\addbibresource[datatype=bibtex]{sources.bib}
+\begin{document}
+\textcite{lee} compared sites \parencite{lee}.
+See the earlier observations \autocite{park}.
+\nocite{*}
+\printbibliography
+\end{document}
