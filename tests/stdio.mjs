@@ -158,9 +158,13 @@ test("free Web account publishes an edit and figure, builds, locates a page and 
       ["plot.pdf", "outgoing", "add"],
     ]);
     assert.equal(preview.reviewMetadata.atRisk, true);
+    assert.deepEqual(preview.warnings, ["REVIEW_METADATA_AT_RISK", "ASSET_UPLOAD_RISK"]);
+    assert.deepEqual(preview.assetUploadRisk.paths, ["plot.pdf"]);
     assert.deepEqual(web.state.writes, []);
     const receipt = await call("publish", { project, changeSetId: preview.changeSetId });
     assert.equal(receipt.status, "verified");
+    assert.deepEqual(receipt.warnings, preview.warnings);
+    assert.deepEqual(receipt.assetUploadRisk, preview.assetUploadRisk);
     assert.equal(receipt.changeSetId, preview.changeSetId);
     assert.deepEqual(receipt.operations.map(op => op.kind), ["upload_asset", "update_doc"]);
     assert.deepEqual(web.state.writes, ["upload", "applyOtUpdate"]);
@@ -216,3 +220,68 @@ test("stdio exits cleanly on EOF and supported signals", { timeout: 30000 }, asy
     assert.deepEqual(JSON.parse(response), { jsonrpc: "2.0", id: 1, result: {} });
   }
 });
+
+const pullFaults = ["rename", "link", "cleanup", "EOF", ...(process.platform === "win32" ? [] : ["SIGTERM"])];
+for (const fault of pullFaults) {
+  const crash = !["EOF", "SIGTERM"].includes(fault);
+  const title = crash ? "recovers a pull interrupted after " + fault : "drains active pulls on " + fault;
+  test(title, { timeout: 30000 }, async t => {
+    const runtime = environment(t);
+    const web = await startOverleaf(t, runtime.HOME, "new Figure");
+    const env = { ...runtime, ...web.env, OVERLEAF_MCP_BASE_URL: web.origin };
+    const auth = start(t, env, ["auth", "--mode", "web", "--stdin", "--file-store"]);
+    auth.child.stdin.end("curl '" + web.origin + "/project' -H 'User-Agent: Fixture Browser/1' -b 'overleaf_session2=private-test-value'\n");
+    await auth.finish();
+
+    const { loadConfig } = await import("../dist/config.js");
+    const { ensureWorkspace } = await import("../dist/backends/local/workspace.js");
+    const { StateStore } = await import("../dist/overleaf/state-store.js");
+    const { scanWorkspace, sha256 } = await import("../dist/overleaf/snapshot.js");
+    const { projectKey } = await import("../dist/overleaf/project-resolver.js");
+    const { existsSync, statSync, readdirSync } = await import("node:fs");
+    const config = loadConfig(env);
+    const state = new StateStore(config);
+    t.after(() => state.close());
+    const binding = {
+      origin: web.origin, projectId: web.state.project._id, alias: "paper", workspaceId: "test",
+      profile: "default", syncBackend: "web", reviewPolicy: "warn", roots: [], include: [], exclude: [],
+    };
+    const key = projectKey(binding);
+    const root = await ensureWorkspace(config.homeDir, binding.workspaceId);
+    const target = join(root, "main.tex");
+    writeFileSync(target, "old Figure");
+    writeFileSync(join(root, "second.tex"), "would be deleted");
+    state.saveBinding(binding);
+    state.recordPull(binding, "main.tex", (await scanWorkspace(config.homeDir, root, key)).entries, []);
+    const { changeSetId } = await session(env, [], call => call("pull", { project: "paper", action: "preview" }));
+    const preload = new URL("./fixtures/pull-fault.mjs", import.meta.url).href;
+    const hooks = [env.NODE_OPTIONS, "--import=" + preload].filter(Boolean).join(" ");
+    const { child, finish } = start(t, { ...env, PULL_FAULT: fault, NODE_OPTIONS: hooks }, ["serve"]);
+    child.stderr.on("data", chunk => {
+      if (!chunk.toString().includes("ready-to-drain")) return;
+      if (fault === "EOF") child.stdin.end();
+      else child.kill(fault);
+    });
+    child.stdin.write(JSON.stringify({
+      jsonrpc: "2.0", id: 1, method: "tools/call",
+      params: { name: "overleaf_pull", arguments: { project: "paper", action: "apply", changeSetId } },
+    }) + "\n");
+    await finish(crash ? 77 : 0);
+    if (crash) {
+      assert.equal(state.pendingPull(binding).length, 1);
+      assert.equal(state.getBaseline(key, "main.tex").sha256, sha256("old Figure"));
+      if (fault === "rename") assert.equal(existsSync(target), false);
+      else assert.equal(statSync(target).nlink, fault === "link" ? 2 : 1);
+      // Reopen through a plain read. Recovery must precede the workspace scan.
+      await session(env, [], call => call("inspect", { project: "paper", view: "tree" }));
+    }
+    const expected = fault === "rename" ? "old Figure" : "new Figure";
+    assert.equal(readFileSync(target, "utf8"), expected);
+    assert.equal(statSync(target).nlink, 1);
+    assert.deepEqual(state.pendingPull(binding), []);
+    assert.equal(state.getBaseline(key, "main.tex").sha256, sha256(expected));
+    assert.equal(state.getBaseline(key, "second.tex").sha256, sha256("would be deleted"));
+    assert.deepEqual(readdirSync(root).sort(), ["main.tex", "second.tex"]);
+    state.acquireProjectLock(binding)();
+  });
+}

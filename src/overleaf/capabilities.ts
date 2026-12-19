@@ -80,11 +80,13 @@ export class Capabilities {
 
   private async localTools(): Promise<LocalProbe> {
     const { signal } = this.controller;
+    signal.throwIfAborted();
     const tools = Object.keys(versions) as LocalTool[];
     const entries = await Promise.all(
       tools.map(async tool => [tool, await this.probeTool(tool, versions[tool], signal)] as const),
     );
     const local = Object.fromEntries(entries) as CapabilityState["local"];
+    signal.throwIfAborted();
     const dockerImage =
       local.docker &&
       this.config.allowLocalCompile &&

@@ -1,12 +1,13 @@
 import { lstatSync } from "node:fs";
 import { link, mkdtemp, rename, rmdir, unlink, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { MAX_ASSET_BYTES } from "../config.js";
 import { assertNoCaseCollisions } from "../utils/path-guard.js";
 import { OverleafMcpError, type OverleafErrorCode } from "./errors.js";
 import { createIgnoreMatcher, PULL_STAGING_PREFIX } from "./policy.js";
-import { readBlob, readRegularFile, sha256, workspaceFile } from "./snapshot.js";
-import type { SourceEntry, SourceSnapshot } from "./types.js";
+import { readBlob, readRegularFile, sha256, workspaceFile, workspaceTarget } from "./snapshot.js";
+import type { PullIntent, StateStore } from "./state-store.js";
+import type { ProjectBinding, SourceEntry, SourceSnapshot } from "./types.js";
 
 export interface Change {
   path: string;
@@ -32,18 +33,21 @@ export function reconcile(
   const bases = index(baselines);
   const locals = index(local.entries);
   const remotes = index(remote.entries);
+  const web = remote.backend === "web";
   const paths = new Set([...bases.keys(), ...locals.keys(), ...remotes.keys()]);
   assertNoCaseCollisions(paths);
   return [...paths].sort().map(path => {
     const base = bases.get(path);
     const local = locals.get(path);
     const remote = remotes.get(path);
+    const webDoc = web && (remote ?? base ?? local)?.kind === "doc";
+    const hash = (file?: SourceEntry) => (webDoc ? file?.webTextSha256 : undefined) ?? file?.sha256;
     // Matching a missing base distinguishes an addition from a deletion.
     let status: Change["status"];
-    if (local?.sha256 === remote?.sha256) status = "converged";
+    if (hash(local) === hash(remote)) status = "converged";
     else if (!associated && locals.size > 0) status = "first_association_conflict";
-    else if (local?.sha256 === base?.sha256) status = "incoming";
-    else if (remote?.sha256 === base?.sha256 && !replacedEntity({ base, remote })) status = "outgoing";
+    else if (hash(local) === hash(base)) status = "incoming";
+    else if (hash(remote) === hash(base) && !replacedEntity({ base, remote })) status = "outgoing";
     else status = "conflict";
     return { path, status, base, local, remote };
   });
@@ -59,19 +63,121 @@ interface ApplyFailure {
   recoveryPath?: string;
 }
 
-async function applyFile(homeDir: string, root: string, { path, base, local, remote }: Change) {
+interface PullJournal {
+  state: Pick<StateStore, "beginPullFile" | "pendingPull" | "clearPullFile" | "recordPull">;
+  binding: ProjectBinding;
+  remoteRoot?: string;
+  remoteCompiler?: string;
+}
+
+// Device and inode can exceed Number.MAX_SAFE_INTEGER, especially on Windows.
+function identity(path: string, directory = false) {
+  const stat = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+  if (!stat) return;
+  if (directory ? !stat.isDirectory() : !stat.isFile()) stale();
+  return stat.dev + ":" + stat.ino;
+}
+
+async function verify(path: string, id: string, hash: string) {
+  if (identity(path) !== id || sha256(await readRegularFile(path, MAX_ASSET_BYTES)) !== hash ||
+      identity(path) !== id) stale();
+}
+
+function partial(path: string, recoveryPath: string): never {
+  throw new OverleafMcpError("PARTIAL_WRITE", "Pull interrupted. The workspace needs recovery before further use.", {
+    nextAction: "Retry workspace access to recover. If a file has changed, preserve both versions and inspect the recovery path.",
+    details: { path, recoveryPath },
+  });
+}
+
+/**
+ * Either finish a verified install or restore a displaced original. Never replace
+ * an editor's new file. A crash during recovery can replay the same checks.
+ */
+async function finishFile(root: string, intent: PullIntent, journal: PullJournal | undefined, recovering: boolean) {
+  const { path, stage, stageId, previousId, previousHash, incomingId, remote } = intent;
+  const target = workspaceTarget(root, path);
+  if (!stage.startsWith(PULL_STAGING_PREFIX) || /[\\/]/.test(stage) || (remote && remote.path !== path)) stale();
+  const dir = join(dirname(target), stage);
+  const next = join(dir, "incoming");
+  const previous = join(dir, "previous");
+  try {
+    const directory = identity(dir, true);
+    if (directory && directory !== stageId) stale();
+    const current = identity(target);
+    const saved = identity(previous);
+    const staged = identity(next);
+    if ((saved && saved !== previousId) || (staged && staged !== incomingId)) stale();
+    // Neither a completed replacement nor a safe rollback is provable.
+    if (previousId && remote && !current && !saved) stale();
+
+    // Only remove a second name when both names identify the journaled
+    // file. All content reads below still require exactly one hard link.
+    if (staged && staged === current) await unlink(next);
+    if (saved && saved === current) {
+      await unlink(previous);
+      await verify(target, saved, previousHash!);
+    }
+    const installed = remote ? current === incomingId : !current && (!recovering || !saved);
+    if (installed && remote) await verify(target, incomingId, remote.sha256);
+    if (!installed && !recovering) stale();
+    if (saved && saved !== current) {
+      await verify(previous, saved, previousHash!);
+      if (!installed) {
+        // A rename completed but the new file was never linked. link() is
+        // exclusive, even if a coauthoring editor recreates the destination.
+        if (current) stale();
+        await link(previous, target);
+      }
+      await unlink(previous);
+    }
+    if (staged && staged !== current) {
+      await verify(next, incomingId, remote?.sha256 ?? sha256(""));
+      await unlink(next);
+    }
+    if (directory) await rmdir(dir);
+    if (installed && identity(target) !== (remote ? incomingId : undefined)) stale();
+    if (journal) {
+      const { state, binding } = journal;
+      if (installed) {
+        // Clear the intent in the same transaction as the per-file baseline.
+        state.recordPull(binding, intent.remoteRoot, remote ? [remote] : [], remote ? [] : [path],
+          [], intent.remoteCompiler, intent);
+      } else {
+        state.clearPullFile(binding, intent);
+      }
+    }
+    return installed;
+  } catch {
+    partial(path, lstatSync(dir, { throwIfNoEntry: false }) ? dir : target);
+  }
+}
+
+/** Called under the project lock, after rechecking the bound workspace allowlist. */
+export async function recoverPull(root: string, journal: PullJournal) {
+  const recovered: { path: string; applied: boolean }[] = [];
+  for (const intent of journal.state.pendingPull(journal.binding)) {
+    const applied = await finishFile(root, intent, journal, true);
+    recovered.push({ path: intent.path, applied });
+  }
+  return recovered;
+}
+
+async function applyFile(homeDir: string, root: string, { path, base, local, remote }: Change, journal?: PullJournal) {
   if (createIgnoreMatcher()(path)) throw new OverleafMcpError("POLICY_DENIED", "Cannot apply excluded files.");
-  if (base?.sha256 !== local?.sha256) stale();
+  const webDoc = journal?.binding.syncBackend !== "git" && (remote ?? base)?.kind === "doc";
+  const original = webDoc ? base?.webTextSha256 ?? base?.sha256 : base?.sha256;
+  if (original !== (webDoc ? local?.webTextSha256 ?? local?.sha256 : local?.sha256)) stale();
   const bytes = remote && (await readBlob(homeDir, remote.sha256));
   const target = workspaceFile(root, path, !!bytes);
   const dir = await mkdtemp(join(dirname(target), PULL_STAGING_PREFIX));
   const next = join(dir, "incoming");
   const previous = join(dir, "previous");
+  let intent: PullIntent;
   try {
     await writeFile(next, bytes ?? Buffer.alloc(0), { flag: "wx", mode: 0o600 });
     if (local) {
-      // Even a deletion may need to restore the original without replacing a racing edit.
-      // Probe on the destination filesystem before moving the original out of place.
+      // A deletion may need to restore the original without replacing a racing edit.
       const probe = join(dir, "probe");
       try {
         await link(next, probe);
@@ -81,53 +187,51 @@ async function applyFile(homeDir: string, root: string, { path, base, local, rem
       await unlink(probe);
     }
     workspaceFile(root, path);
-    if (!!lstatSync(target, { throwIfNoEntry: false }) !== !!local) stale();
-    // Leave a late edit in place. Recheck after claiming the file by rename to catch
-    // an editor that replaced it between verification and the rename.
-    if (local) {
-      if (sha256(await readRegularFile(target, MAX_ASSET_BYTES)) !== local.sha256) stale();
-      await rename(target, previous);
-    }
-    try {
-      if (local && sha256(await readRegularFile(previous, MAX_ASSET_BYTES)) !== local.sha256) stale();
-      // link installs staged bytes atomically only if no editor has recreated the destination.
-      if (bytes) await link(next, target);
-    } catch (error) {
-      if (local) {
-        try {
-          await link(previous, target);
-          await unlink(previous);
-        } catch {
-          // The editor won the race. Never replace its file or lose the displaced version.
-          throw new OverleafMcpError("PARTIAL_WRITE", "Previous version retained for recovery.", {
-            details: { recoveryPath: previous },
-          });
-        }
-      }
-      if ((error as NodeJS.ErrnoException).code === "EEXIST") stale();
-      throw error;
-    }
-    if (local) await unlink(previous);
-  } finally {
-    await unlink(next).catch(() => {});
-    // Non-recursive so a displaced file is preserved on failed rollback.
-    await rmdir(dir).catch(() => {});
+    const previousId = identity(target);
+    if (!!previousId !== !!local) stale();
+    if (local) await verify(target, previousId!, local.sha256);
+    intent = {
+      path, stage: basename(dir), stageId: identity(dir, true)!, incomingId: identity(next)!,
+      previousId, previousHash: local?.sha256, remote,
+      remoteRoot: journal?.remoteRoot, remoteCompiler: journal?.remoteCompiler,
+    };
+    journal?.state.beginPullFile(journal.binding, intent);
+  } catch (error) {
+    // No workspace file has moved yet. Never recursively delete a staging directory.
+    if (identity(next)) await unlink(next);
+    await rmdir(dir);
+    throw error;
   }
+
+  try {
+    if (local) await rename(target, previous);
+    if (local) await verify(previous, intent.previousId!, local.sha256);
+    if (bytes) await link(next, target);
+  } catch (error) {
+    if (await finishFile(root, intent, journal, true)) return;
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") stale();
+    throw error;
+  }
+  await finishFile(root, intent, journal, false);
 }
 
-/** Attempt independent incoming paths only. The caller advances baselines for applied and converged paths. */
-export async function applyIncoming(homeDir: string, root: string, changes: Change[]) {
+/** Finish each file and its baseline before observing cancellation at the next boundary. */
+export async function applyIncoming(
+  homeDir: string, root: string, changes: Change[], signal?: AbortSignal, journal?: PullJournal,
+) {
   const applied: string[] = [];
   const skipped: string[] = [];
   const failed: ApplyFailure[] = [];
+  let cancelled = false;
   for (const change of changes) {
     const { path } = change;
-    if (change.status !== "incoming") {
+    if (change.status === "incoming" && signal?.aborted) cancelled = true;
+    if (change.status !== "incoming" || cancelled) {
       skipped.push(path);
       continue;
     }
     try {
-      await applyFile(homeDir, root, change);
+      await applyFile(homeDir, root, change, journal);
       applied.push(path);
     } catch (error) {
       const code = error instanceof OverleafMcpError ? error.code : "PARTIAL_WRITE";
@@ -135,5 +239,5 @@ export async function applyIncoming(homeDir: string, root: string, changes: Chan
       failed.push({ path, code, ...(typeof recoveryPath === "string" && { recoveryPath }) });
     }
   }
-  return { applied, skipped, failed, partial: failed.length > 0 };
+  return { applied, skipped, failed, cancelled, partial: failed.length > 0 || (cancelled && applied.length > 0) };
 }

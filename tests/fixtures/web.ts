@@ -6,6 +6,18 @@ import { zip } from "./zip.mjs";
 type Node = { name: string; _id: string };
 type Folder = Node & { folders: Folder[]; docs: Node[]; fileRefs: Node[] };
 
+// UpdateManager._sanitizeUpdate operates on the individual UTF-16 units
+// of inserted text. ShareJsUpdateManager splits the resulting line endings.
+export function shareJsSnapshot(before: string, edits: { p: number; d?: string; i?: string }[]) {
+  let text = before;
+  for (const { p, d = "", i = "" } of edits) {
+    if (!text.startsWith(d, p)) throw new Error("Delete mismatch");
+    const inserted = i.replace(/[\ud800-\udfff]/g, "\uFFFD");
+    text = text.slice(0, p) + inserted + text.slice(p + d.length);
+  }
+  return text.split(/\r\n?|\n/).join("\n");
+}
+
 export class MockWebTransport implements WebTransport {
   constructor(readonly projectId = "a".repeat(24)) {}
 
@@ -16,7 +28,13 @@ export class MockWebTransport implements WebTransport {
   historyOt = false;
   otType = "sharejs-text-ot";
   otRequests: string[] = [];
-  otFailure?: "error" | "disconnect";
+  otFailure?: "error" | "disconnect" | "ackError";
+  omitOtType = false;
+  review?: { comments: unknown[]; changes: unknown[] | null };
+  private notifications = new Set<(event: string, ...args: unknown[]) => void>();
+  broadcast = (event: string, ...args: unknown[]) => {
+    for (const emit of this.notifications) emit(event, ...args);
+  };
   failDoc?: string;
   concurrentPrefix = "";
   onWrite?: () => void;
@@ -31,6 +49,7 @@ export class MockWebTransport implements WebTransport {
   sockets: WebRequest[] = [];
   sent: string[] = [];
   joins: string[] = [];
+  docSockets = new Map<string, WebRequest[]>();
   closed = 0;
   commentsStatus = 200;
   threads: unknown = {
@@ -106,6 +125,7 @@ export class MockWebTransport implements WebTransport {
         if (old) old._id = _id;
         else parent.folder.fileRefs.push({ name, _id });
         this.assets.set(parent.prefix + name, Buffer.from(await file.arrayBuffer()));
+        this.broadcast("reciveNewFile", id, { _id, name }, "editor", null, "user");
         return reply({ success: true, entity_type: "file", entity_id: _id });
       }
       const { name, parent_folder_id } = JSON.parse(String(request.body));
@@ -116,6 +136,7 @@ export class MockWebTransport implements WebTransport {
         parent.folder.docs.push(entity);
         this.created.set(entity._id, { path: parent.prefix + name, text: "" });
       } else parent.folder.folders.push({ ...entity, folders: [], fileRefs: [], docs: [] });
+      this.broadcast(path.endsWith("/doc") ? "reciveNewDoc" : "reciveNewFolder", parent.folder._id, entity, "user");
       return reply(entity);
     }
     if (path.endsWith("/threads")) return reply(this.threads, this.commentsStatus);
@@ -136,9 +157,13 @@ export class MockWebTransport implements WebTransport {
     this.sockets.push(request);
     const events = new EventEmitter();
     const frame = (s: string) => events.emit("message", Buffer.from(s));
+    const emit = (name: string, ...args: unknown[]) => queueMicrotask(() => frame(this.modern
+      ? "42" + JSON.stringify([name, ...args])
+      : "5:::" + JSON.stringify({ name, args })));
+    this.notifications.add(emit);
     const socket = Object.assign(events, {
       readyState: 1,
-      close: () => { this.closed++; events.emit("close"); },
+      close: () => { this.notifications.delete(emit); this.closed++; events.emit("close"); },
       send: (s: string) => {
         this.sent.push(s);
         if (s === "40") return queueMicrotask(() => frame("40"));
@@ -153,33 +178,49 @@ export class MockWebTransport implements WebTransport {
           if (!this.autoJoin) ack(this.project);
         } else if (event === "joinDoc") {
           this.joins.push(docId);
+          this.docSockets.set(docId, [...(this.docSockets.get(docId) ?? []), request]);
           const text = this.docText(docId);
           if (this.omitDocAck) return;
           if (this.historyOt) {
             const pos = text.lastIndexOf("\n") + 1;
             const ranges = [{ pos, length: text.length - pos }];
-            const content = { content: text, comments: [{ id: docId === "d1" ? "first" : "last", ranges }] };
+            const content = { content: text, trackedChanges: this.review?.changes,
+              comments: this.review?.comments ?? [{ id: docId === "d1" ? "first" : "last", ranges }] };
             ack(content, version, [], null, "history-ot");
             return;
           }
           const lines = Buffer.from(text).toString("latin1").split("\n");
           const op = { t: docId === "d1" ? "first" : "last", p: 0, c: this.staleAnchor ? "not present" : text.slice(0, 5) };
-          ack(lines, version, [], { comments: [{ op }] }, this.otType);
+          ack(lines, version, [], this.review ?? { comments: [{ op }], changes: [] }, ...(this.omitOtType ? [] : [this.otType]));
         } else if (event === "applyOtUpdate") {
           this.onWrite?.();
           this.otRequests.push(docId);
-          const emit = (name: string, ...args: unknown[]) => queueMicrotask(() => frame(this.modern
-            ? "42" + JSON.stringify([name, ...args])
-            : "5:::" + JSON.stringify({ name, args })));
-          ack();
           const failure = (!this.failDoc || this.failDoc === docId) && this.otFailure;
+          if (failure === "ackError") {
+            return queueMicrotask(() => frame((this.modern ? "43" + id : "6:::" + id + "+") + '["rejected"]'));
+          }
+          ack();
           if (failure === "disconnect") return queueMicrotask(() => events.emit("close"));
           const reject = () => emit("otUpdateError", "rejected", { doc_id: docId });
           if (failure || update.v !== version || update.doc !== docId) return reject();
-          let text = this.docText(docId);
-          for (const { p, i, d } of update.op) {
-            if (d && !text.startsWith(d, p)) return reject();
-            text = text.slice(0, p) + (i ?? "") + text.slice(p + (d?.length ?? 0));
+          let text = this.docText(docId).replace(/\r\n?/g, "\n");
+          if (this.historyOt) {
+            let cursor = 0, output = "";
+            for (const part of update.op[0].textOperation) {
+              if (typeof part === "string") output += part;
+              else {
+                if (part > 0) output += text.slice(cursor, cursor + part);
+                cursor += Math.abs(part);
+              }
+            }
+            if (cursor !== text.length) return reject();
+            text = output;
+          } else {
+            try {
+              text = shareJsSnapshot(text, update.op);
+            } catch {
+              return reject();
+            }
           }
           text = this.concurrentPrefix + text;
           if (docId === this.project.rootDoc_id) this.main = text;

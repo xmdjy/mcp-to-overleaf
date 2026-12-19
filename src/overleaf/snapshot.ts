@@ -1,8 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
+import { isUtf8 } from "node:buffer";
 import { constants, lstatSync, mkdirSync } from "node:fs";
 import { open, opendir, rename, unlink, writeFile } from "node:fs/promises";
 import { join, posix } from "node:path";
-import { MAX_ASSET_BYTES, MAX_ZIP_ENTRIES, MAX_ZIP_UNCOMPRESSED_BYTES } from "../config.js";
+import { MAX_ASSET_BYTES, MAX_OT_DOC_BYTES, MAX_ZIP_ENTRIES, MAX_ZIP_UNCOMPRESSED_BYTES } from "../config.js";
 import { assertNoCaseCollisions, validateProjectRelativePath } from "../utils/path-guard.js";
 import { OverleafMcpError } from "./errors.js";
 import { createIgnoreMatcher } from "./policy.js";
@@ -11,6 +12,10 @@ import type { SourceBackend, SourceEntry, SourceSnapshot } from "./types.js";
 
 export function sha256(data: string | Buffer): string {
   return createHash("sha256").update(data).digest("hex");
+}
+
+export function normalizeWebText(text: string): string {
+  return text.replace(/\r\n?/g, "\n");
 }
 
 function invalidPath(): never {
@@ -22,7 +27,7 @@ function tooLarge(): never {
 }
 
 /** The root is already authorized. Do not follow even an internal symlink through an ignored directory. */
-export function workspaceFile(root: string, path: string, createParents = false): string {
+export function workspaceTarget(root: string, path: string, createParents = false): string {
   const parts = validateProjectRelativePath(path).split("/");
   const name = parts.pop()!;
   let parent = root;
@@ -32,7 +37,11 @@ export function workspaceFile(root: string, path: string, createParents = false)
     if (createParents && !lstatSync(parent, { throwIfNoEntry: false })) mkdirSync(parent, { mode: 0o700 });
     if (!lstatSync(parent, { throwIfNoEntry: false })?.isDirectory()) invalidPath();
   }
-  const target = join(parent, name);
+  return join(parent, name);
+}
+
+export function workspaceFile(root: string, path: string, createParents = false): string {
+  const target = workspaceTarget(root, path, createParents);
   const stat = lstatSync(target, { throwIfNoEntry: false });
   if (stat && (!stat.isFile() || stat.nlink !== 1)) invalidPath();
   return target;
@@ -46,7 +55,7 @@ export async function readRegularFile(path: string, maxBytes: number): Promise<B
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const stat = await file.stat();
-    if (!stat.isFile() || stat.dev !== info.dev || stat.ino !== info.ino) invalidPath();
+    if (!stat.isFile() || stat.nlink !== 1 || stat.dev !== info.dev || stat.ino !== info.ino) invalidPath();
     if (stat.size > maxBytes) tooLarge();
     const bytes = Buffer.alloc(stat.size);
     let offset = 0;
@@ -56,7 +65,7 @@ export async function readRegularFile(path: string, maxBytes: number): Promise<B
       offset += bytesRead;
     }
     const after = await file.stat();
-    if (offset !== stat.size || after.size !== stat.size || stat.mtimeMs !== after.mtimeMs) {
+    if (after.nlink !== 1 || offset !== stat.size || after.size !== stat.size || stat.mtimeMs !== after.mtimeMs) {
       throw new OverleafMcpError("STALE_BASE", "File changed while being read.");
     }
     return bytes;
@@ -147,7 +156,11 @@ export async function scanWorkspace(
         remainingBytes -= bytes.length;
         const kind = classifySource(path);
         const hash = storeBlobs ? await storeBlob(homeDir, bytes) : sha256(bytes);
-        entries.push({ path, kind, sha256: hash, size: bytes.length });
+        // The Web tree can classify a nonstandard extension as an editable document.
+        // Compute an optional projection without rewriting assets, Git blobs or local bytes.
+        const projected = bytes.length <= MAX_OT_DOC_BYTES && bytes.includes(13) && !bytes.includes(0) && isUtf8(bytes)
+          ? { webTextSha256: sha256(normalizeWebText(bytes.toString())) } : {};
+        entries.push({ path, kind, sha256: hash, size: bytes.length, ...projected });
       }
     }
   }

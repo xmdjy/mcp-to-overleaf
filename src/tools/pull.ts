@@ -2,7 +2,7 @@ import { mkdir } from "node:fs/promises";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { ensureWorkspace } from "../backends/local/workspace.js";
-import type { WebBackend } from "../backends/web/client.js";
+import { publicationWarnings, warningNotice } from "../overleaf/publication.js";
 import { OverleafMcpError } from "../overleaf/errors.js";
 import { createIgnoreMatcher } from "../overleaf/policy.js";
 import { projectKey } from "../overleaf/project-resolver.js";
@@ -17,7 +17,9 @@ type Comparison = Awaited<ReturnType<typeof compareSync>>;
 function describeChanges({ changes, info, local, remote, recovery }: Comparison) {
   const differences = changes.filter(c => c.status !== "converged").map(c => ({
     path: c.path, status: c.status, kind: (c.remote ?? c.local ?? c.base)?.kind,
-    baseHash: c.base?.sha256, localHash: c.local?.sha256, remoteHash: c.remote?.sha256,
+    baseHash: c.base?.sha256, remoteHash: c.remote?.sha256,
+    localHash: remote.backend === "web" && (c.remote ?? c.base ?? c.local)?.kind === "doc"
+      ? c.local?.webTextSha256 ?? c.local?.sha256 : c.local?.sha256,
     docId: c.remote?.docId, docVersion: c.remote?.docVersion, fileId: c.remote?.fileId,
     action: !c.local || !c.remote ? (c.base ? "delete" : "add") : "modify",
   }));
@@ -52,37 +54,53 @@ export function planJson(comparison: Comparison) {
   });
 }
 
-async function reviewStatus(web: WebBackend, project: ProjectBinding, comparison: Comparison, signal: AbortSignal) {
+function reviewStatus(project: ProjectBinding, comparison: Comparison, direction: "pull" | "publish") {
   const policy = project.reviewPolicy;
-  const changed = new Set(comparison.changes.filter(c => c.status !== "converged").map(c => c.path));
-  try {
-    const { coverage, threads } = await web.comments(project.projectId, { status: "all", signal });
-    const paths = [...new Set(threads.flatMap(t => t.path && changed.has(t.path) ? [t.path] : []))];
-    return { policy, coverage, paths, atRisk: paths.length ? true : coverage === "complete" ? false : null };
-  } catch (error) {
-    if (!(error instanceof OverleafMcpError) || error.code !== "CAPABILITY_UNAVAILABLE") throw error;
-    return { policy, coverage: "unsupported", paths: [], atRisk: null };
+  if (comparison.transport === "git") {
+    return { policy, atRisk: direction === "publish", coverage: "unsupported", paths: [], unknown: [] };
   }
+  const comments: string[] = [], trackedChanges: string[] = [], paths: string[] = [];
+  const unknown: string[] = [];
+  for (const change of comparison.changes) {
+    if (change.status === "converged" || change.remote?.kind !== "doc") continue;
+    const ranges = comparison.remote.review.get(change.path);
+    if (!ranges?.complete) unknown.push(change.path);
+    if (ranges?.comments) comments.push(change.path);
+    if (ranges?.trackedChanges) trackedChanges.push(change.path);
+    if (ranges?.comments || ranges?.trackedChanges) paths.push(change.path);
+  }
+  return { policy, paths, comments, trackedChanges, unknown, coverage: unknown.length ? "partial" : "complete",
+    atRisk: paths.length ? true : unknown.length ? null : false };
 }
 
 export async function previewChanges(
   deps: ToolRuntimeDeps, project: Project, direction: "pull" | "publish",
   signal: AbortSignal, options: {
-    profile?: string; targetDir?: string; includeReview?: boolean; syncBackend?: SyncBackend;
+    profile?: string; targetDir?: string; syncBackend?: SyncBackend;
   } = {},
 ) {
   const binding = bindingFor(deps, project, options.profile, options.targetDir, options.syncBackend);
-  const comparison = await compareSync(deps, binding, signal, direction === "pull" ? "pull" : "preview");
-  const reviewMetadata = comparison.transport === "git"
-    ? { policy: binding.reviewPolicy, atRisk: direction === "publish", coverage: "unsupported" }
-    : options.includeReview ? await reviewStatus(comparison.backend, binding, comparison, signal) : undefined;
+  const comparison = await compareSync(deps, binding, signal, direction === "pull" ? "pull" : "preview", true);
+  const reviewMetadata = reviewStatus(binding, comparison, direction);
   const transport = direction === "pull" ? binding.syncBackend : comparison.transport;
   const { changeSetId, expiresAt } = deps.state.createChangeSet({
     projectKey: comparison.info.key, direction, transport, planJson: planJson(comparison),
   });
-  const data = { ...describeChanges(comparison), direction, transport, reviewMetadata, changeSetId, expiresAt };
+  for (const path of [...reviewMetadata.paths, ...reviewMetadata.unknown]) {
+    deps.state.addWarning(changeSetId, path, "REVIEW_METADATA_AT_RISK");
+  }
+  if (transport === "web-ot") {
+    for (const change of comparison.changes) {
+      if (change.status === "outgoing" && !change.remote && change.local?.kind === "file") {
+        deps.state.addWarning(changeSetId, change.path, "ASSET_UPLOAD_RISK");
+      }
+    }
+  }
+  const risks = publicationWarnings(deps.state, changeSetId, transport === "git" && direction === "publish");
+  const data = { ...describeChanges(comparison), pullRecovery: project.pullRecovery,
+    direction, transport, reviewMetadata, changeSetId, expiresAt, ...risks };
   return formatSuccessResult(
-    `**${direction} preview** · ${data.changes.length} changes, ${data.conflicts.length} conflicts. Change set \`${changeSetId}\`.`,
+    `**${direction} preview** · ${data.changes.length} changes, ${data.conflicts.length} conflicts. Change set \`${changeSetId}\`.${warningNotice(risks)}`,
     data,
   );
 }
@@ -137,7 +155,7 @@ async function pull(deps: ToolRuntimeDeps, project: Project, args: z.infer<typeo
       details: { operations: comparison.recovery },
     });
   }
-  const description = describeChanges(comparison);
+  const description = { ...describeChanges(comparison), pullRecovery: project.pullRecovery };
   if (description.conflicts.some(c => c.status === "first_association_conflict")) {
     throw new OverleafMcpError("SYNC_CONFLICT", "The destination contains files without a shared baseline.", {
       nextAction: "Reconcile the existing files manually or choose a new empty destination.",
@@ -161,21 +179,31 @@ async function pull(deps: ToolRuntimeDeps, project: Project, args: z.infer<typeo
     deps.state.saveBinding(binding, { createOnly: !project.binding });
   }
 
-  const result = await applyIncoming(deps.config.homeDir, info.localRoot, changes);
-  const applied = new Set(result.applied);
-  const verified = changes.filter(c => c.status === "converged" || applied.has(c.path));
-  const reconciled = !result.failed.length && !description.conflicts.length
+  const result = await applyIncoming(deps.config.homeDir, info.localRoot, changes, signal, {
+    state: deps.state, binding, remoteRoot: remote.root, remoteCompiler: remote.compiler,
+  });
+  // Applied paths already committed independently, even across an interruption.
+  const verified = changes.filter(c => c.status === "converged");
+  const reconciled = !result.cancelled && !result.failed.length && !description.conflicts.length
     ? [...new Set(comparison.recovery.map(op => op.publicationId))] : [];
-  const data = { ...description, ...result, workspaceId: binding.workspaceId, alias: binding.alias, reconciled };
+  const data = { ...description, ...result, pullRecovery: project.pullRecovery, workspaceId: binding.workspaceId, alias: binding.alias, reconciled };
   try {
     deps.state.recordPull(binding, remote.root, verified.flatMap(c => c.remote ?? []),
       verified.filter(c => !c.remote).map(c => c.path), reconciled, remote.compiler);
   } catch {
-    throw new OverleafMcpError("PARTIAL_WRITE", "Could not record the new baseline after pull.", { details: data });
+    throw new OverleafMcpError("PARTIAL_WRITE", "Could not record the new baseline after pull.", {
+      details: { ...data, partial: true, reconciled: [] },
+    });
   }
   if (result.failed.length) {
-    throw new OverleafMcpError(result.applied.length ? "PARTIAL_WRITE" : result.failed[0].code,
-      "Some incoming files could not be applied. Inspect the workspace before retrying.", { details: data });
+    const partial = result.applied.length > 0 || result.failed.some(f => f.code === "PARTIAL_WRITE");
+    throw new OverleafMcpError(partial ? "PARTIAL_WRITE" : result.failed[0].code,
+      "Some incoming files could not be applied. Inspect the workspace and any recovery paths before retrying.",
+      { details: data });
+  }
+  if (result.cancelled) {
+    throw new OverleafMcpError(result.applied.length ? "PARTIAL_WRITE" : "CANCELLED",
+      "Pull cancelled at a file boundary. Completed files and their baselines were saved.", { details: data });
   }
   return formatSuccessResult(
     `Applied ${result.applied.length} files in \`${info.localRoot}\`. Preserved ${description.conflicts.length} conflicts.`, data,

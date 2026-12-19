@@ -1,6 +1,6 @@
 import type { StoredCredential, WebAuthState } from "../../overleaf/types.js";
 import { OverleafMcpError } from "../../overleaf/errors.js";
-import { expired, type WebTransport } from "./transport.js";
+import { cookieJar, expired, type WebTransport } from "./transport.js";
 
 /** Internal bootstrap material. Never return the dashboard or CSRF token to a tool. */
 export interface WebSession {
@@ -35,6 +35,18 @@ export function sessionHeaders(credential: StoredCredential): Record<string, str
   const headers: Record<string, string> = { Cookie: credential.cookie };
   if (credential.userAgent) headers["User-Agent"] = credential.userAgent;
   return headers;
+}
+
+/** Native transport also sees redirects. Supply the same cookie handling
+ * around dashboard and socket handshakes for injected transports. */
+export function sessionHandshake(transport: WebTransport, credential: StoredCredential) {
+  const headers = sessionHeaders(credential);
+  const origin = new URL(credential.origin).origin;
+  const cookies = transport.managesCookies ? undefined : cookieJar(transport, origin, headers);
+  return {
+    headers: (path: string) => cookies?.headers(new URL(path, origin), headers) ?? headers,
+    capture: (path: string, fields: Headers) => cookies?.capture(new URL(path, origin), fields.getSetCookie()),
+  };
 }
 
 const entities: Record<string, string> = { amp: "&", quot: '"', apos: "'", lt: "<", gt: ">" };
@@ -99,13 +111,15 @@ export async function verifyWebSession(
   credential: StoredCredential,
   signal?: AbortSignal,
 ): Promise<WebSession> {
+  const handshake = sessionHandshake(transport, credential);
   const response = await transport.request({
     origin: credential.origin,
     path: "/project",
     method: "GET",
-    headers: sessionHeaders(credential),
+    headers: handshake.headers("/project"),
     signal,
   });
+  handshake.capture("/project", response.headers);
   const { fields, projectBlobs } = parseDashboard(response.body.toString("utf8"));
   const csrfToken = fields.get("ol-csrftoken") ?? fields.get("_csrf") ?? fields.get("csrftoken");
   if (response.status !== 200 || !csrfToken?.trim() || /[\r\n\0]/.test(csrfToken)) {

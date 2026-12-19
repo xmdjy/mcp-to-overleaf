@@ -526,6 +526,61 @@ describe("manuscript workflow over MCP", () => {
     expect(JSON.parse(String(request.body))).toMatchObject({ rootDoc_id: "d2", compiler: "xelatex" });
   });
 
+  it("distinguishes explicit engine overrides from detected preferences and the remote compiler", async () => {
+    web.main = "% !TeX program = xelatex\n\\documentclass{article}";
+    expect(await call("build", { target: "remote", engine: "xelatex" })).toMatchObject({
+      error: { code: "CAPABILITY_UNAVAILABLE", details: { requestedEngine: "xelatex", configuredEngine: "pdflatex" } },
+    });
+    expect(web.requests.some(request => request.method === "POST")).toBe(false);
+    const before = web.sockets.length;
+    const build = await call("build", { target: "remote" });
+    expect(build).toMatchObject({
+      detection: { engine: "xelatex" }, requestedEngine: "auto", observedEngine: "pdflatex",
+      configuredEngine: "pdflatex", engine: "pdflatex",
+    });
+    expect(web.sockets.length - before).toBe(2); // Snapshot and independent readback.
+    expect(await call("artifact", { buildId: build.buildId, kind: "summary" })).toMatchObject({
+      requestedEngine: "auto", observedEngine: "pdflatex",
+    });
+  });
+
+  it("retains remote timeout diagnostics under the build ID in the error receipt", async () => {
+    web.compileStatus = "timedout";
+    web.log = "This is LuaHBTeX, Version 1.2\n! Missing number.\n";
+    const result = await call("build", { target: "remote", engine: "pdflatex" });
+    expect(result).toMatchObject({
+      error: { code: "COMPILE_TIMEOUT", details: { status: "timedout", buildId: expect.any(String) } },
+    });
+    const { details: { buildId } } = result.error as { details: { buildId: string } };
+    expect(await call("artifact", { buildId, kind: "summary" })).toMatchObject({
+      status: "error", requestedEngine: "pdflatex", observedEngine: "lualatex",
+      diagnostics: [expect.objectContaining({ message: "Missing number." })],
+    });
+    expect(await call("artifact", { buildId, kind: "log" })).toMatchObject({ log: web.log });
+  });
+
+  it("keeps a verified Web build current when only local document line endings differ", async () => {
+    web.main = "\\documentclass{article}\nEnd\n";
+    const { localRoot } = await pull("materialize");
+    writeFileSync(join(String(localRoot), "main.tex"), web.main.replaceAll("\n", "\r\n"));
+    const build = await call("build", { target: "remote" });
+    expect(build).toMatchObject({ status: "success", localDiverged: false });
+    expect(await call("artifact", { buildId: build.buildId, kind: "summary" })).toMatchObject({ stale: false });
+    expect(await call("status", {})).toMatchObject({ latestBuild: { stale: false } });
+  });
+
+  it("keeps the Web baseline clean when compiling a local CRLF copy", async () => {
+    web.main = "\\documentclass{article}\nEnd\n";
+    const { localRoot } = await pull("materialize");
+    writeFileSync(join(String(localRoot), "main.tex"), web.main.replaceAll("\n", "\r\n"));
+    vi.spyOn(processRunner, "runProcess").mockImplementation(async (_, args) => {
+      const out = args.find(a => a.startsWith("-outdir="))!.slice(8);
+      writeFileSync(join(out, "main.pdf"), "%PDF-1.5");
+      return { code: 0, stdout: "", stderr: "" };
+    });
+    expect(await call("build", { target: "latexmk" })).toMatchObject({ status: "success", localDiverged: false });
+  });
+
   it("uses current project settings on refresh without mutating the last pull", async () => {
     await pull("materialize");
     web.project.compiler = "lualatex";

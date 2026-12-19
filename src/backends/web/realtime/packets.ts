@@ -24,6 +24,13 @@ function packetId(value: string): number {
   return +value;
 }
 
+/** Connections never accept a frame from the other protocol after negotiation. */
+export function decodeWirePacket(frame: string, framing: Framing): Packet {
+  const legacy = /^\d:/.test(frame);
+  if (legacy !== (framing === "legacy")) invalid();
+  return decodePacket(frame);
+}
+
 /** Socket.IO 0.9 (Overleaf fork) and Engine.IO text frames on the default namespace. */
 export function decodePacket(frame: string): Packet {
   if (Buffer.byteLength(frame) > MAX_HTTP_JSON_BYTES) {
@@ -52,7 +59,10 @@ export function decodePacket(frame: string): Packet {
   if (frame === "0::" || frame === "41" || frame === "1") return { type: "disconnect" };
   if (frame === "2::") return { type: "ping" };
   if (frame.startsWith("7:::")) return { type: "error", data: frame.slice(4) };
-  if (frame.startsWith("40")) return { type: "connect", data: frame.slice(2) };
+  if (frame === "40" || frame.startsWith("40{")) {
+    if (frame.length > 2) parse(frame.slice(2));
+    return { type: "connect", data: frame.slice(2) };
+  }
   if (frame.startsWith("44")) return { type: "error", data: frame.slice(2) };
   if (frame.startsWith("2")) return { type: "ping", data: frame.slice(1) };
   if (frame.startsWith("3")) return { type: "pong", data: frame.slice(1) };

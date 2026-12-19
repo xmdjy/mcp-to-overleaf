@@ -4,15 +4,16 @@ import type { SourceLocation } from "../../latex/synctex.js";
 import { assertRemoteOperationAllowed, checkReviewPolicy } from "../../overleaf/policy.js";
 import { projectKey } from "../../overleaf/project-resolver.js";
 import { publicationError, type PublishInput } from "../../overleaf/publication.js";
-import { readBlob, storeBlob } from "../../overleaf/snapshot.js";
+import { normalizeWebText, readBlob, storeBlob } from "../../overleaf/snapshot.js";
 import type { RemoteBuildContext, SourceEntry, StoredCredential } from "../../overleaf/types.js";
 import { assertNoCaseCollisions } from "../../utils/path-guard.js";
 import { checkEntityWrite, EntityWriter, parentPath, verifyAsset, type EntityWrite } from "./assets.js";
 import { listComments, type CommentOptions } from "./comments.js";
 import { compileRemote, syncCode, type RemoteCompileOptions } from "./compile.js";
 import { listProjects } from "./projects.js";
-import { RealtimeConnection } from "./realtime/connection.js";
-import { applyDocument, preflightDocument } from "./realtime/documents.js";
+import { PublicationConnections } from "./realtime/publication.js";
+import { RealtimeConnection, type JoinedDoc } from "./realtime/connection.js";
+import { applyDocument, preflightDocument, reviewRanges } from "./realtime/documents.js";
 import { buildOtOperation } from "./realtime/ot.js";
 import { verifyWebSession } from "./session.js";
 import { fetchWebSnapshot, type SnapshotOptions, type WebSnapshot } from "./snapshot.js";
@@ -42,10 +43,12 @@ function comparePath(a: string, b: string) {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-function hasReviewMetadata(ranges: unknown) {
-  if (!ranges || typeof ranges !== "object") return false;
-  const { comments, changes } = ranges as { comments?: unknown; changes?: unknown };
-  return [comments, changes].some(value => Array.isArray(value) && value.length > 0);
+function checkReview({ binding, state, changeSetId }: WebPublish, path: string, doc: JoinedDoc) {
+  const { complete, comments, trackedChanges } = reviewRanges(doc.ranges);
+  if (!complete || comments || trackedChanges) {
+    state.addWarning(changeSetId, path, "REVIEW_METADATA_AT_RISK");
+    checkReviewPolicy(binding.reviewPolicy, true);
+  }
 }
 
 /** One authenticated origin/profile. Socket lifetimes are scoped to each request. */
@@ -84,7 +87,8 @@ export class WebBackend {
       fetchWebSnapshot(this.transport, this.credential, this.config.homeDir, projectId, { ...options, signal }));
   }
 
-  private async preflight({ binding, remote, changes, allowAssetOverwrite }: WebPublish, signal: AbortSignal) {
+  private async preflight(input: WebPublish, signal: AbortSignal) {
+    const { binding, remote, changes, allowAssetOverwrite } = input;
     const connection = await RealtimeConnection.connect(this.transport, this.credential, binding.projectId, signal);
     try {
       const tree = await connection.joinProject();
@@ -114,12 +118,15 @@ export class WebBackend {
           const upload = { kind: "upload_asset", path, previous, bytes } as const;
           checkEntityWrite(upload, tree, allowAssetOverwrite);
           if (previous) await verifyAsset(this.transport, this.credential, binding.projectId, previous, signal);
+          else input.state.addWarning(input.changeSetId, path, "ASSET_UPLOAD_RISK");
           assets.push(upload);
         } else {
-          const text = decodeText(bytes);
+          const raw = decodeText(bytes);
+          const text = normalizeWebText(raw);
+          const hash = text === raw ? local.sha256 : await storeBlob(this.config.homeDir, Buffer.from(text));
           if (previous) {
             const doc = await preflightDocument(connection, tree, previous, text);
-            checkReviewPolicy(binding.reviewPolicy, hasReviewMetadata(doc.ranges));
+            checkReview(input, path, doc);
             expected.set(path, { ...previous, docVersion: doc.version, otType: doc.otType });
           } else {
             checkEntityWrite({ kind: "create_doc", path }, tree);
@@ -132,7 +139,7 @@ export class WebBackend {
           const root = path === binding.defaultRoot || binding.roots.includes(path);
           const references = /\\(?:input|include|subfile|includegraphics|bibliography|addbibresource)\b/.test(text);
           const priority = path === tree.root ? 5 : root ? 4 : (previous ? 2 : 0) + Number(references);
-          documents.push({ priority, edit: { kind: "update_doc", path, text, sha256: local.sha256 } });
+          documents.push({ priority, edit: { kind: "update_doc", path, text, sha256: hash } });
         }
         if (!previous || previous.kind === "file") {
           let parent = parentPath(path);
@@ -164,7 +171,18 @@ export class WebBackend {
         }
         operations.push(edit);
       }
-      if (operations.some(op => op.kind === "create_doc")) await storeBlob(this.config.homeDir, Buffer.alloc(0));
+      if (operations.some(op => op.kind === "create_doc")) {
+        // Probe the deployment before creating anything. A missing or unknown
+        // protocol cannot be discovered safely by creating a test document.
+        const sample = remote.entries.find(e => e.docId === tree.rootDoc_id && e.kind === "doc") ??
+          remote.entries.find(e => e.kind === "doc");
+        const type = sample?.docId && (await connection.joinDoc(sample.docId)).otType;
+        if (type !== "sharejs-text-ot" && type !== "history-ot") {
+          throw new OverleafMcpError("UNSUPPORTED_OT_FORMAT",
+            "Cannot verify a supported document OT format before creating a new document.");
+        }
+        await storeBlob(this.config.homeDir, Buffer.alloc(0));
+      }
       const csrf = operations.some(op => op.kind !== "update_doc") ? (await this.session(signal)).csrfToken : undefined;
       return { operations, expected, folders, csrf };
     } finally {
@@ -183,8 +201,9 @@ export class WebBackend {
     const { operations, expected, folders, csrf } = await this.bounded(input.signal, signal => this.preflight(input, signal));
     const timeout = AbortSignal.timeout(this.config.timeoutSec * 1000);
     const signal = AbortSignal.any([input.signal, timeout]);
+    const sessions = new PublicationConnections(this.transport, this.credential, binding.projectId, signal);
     const writer = new EntityWriter(this.transport, this.credential, binding.projectId, csrf ?? "", folders,
-      signal, input.allowAssetOverwrite);
+      signal, sessions, input.allowAssetOverwrite);
     const execute = async (op: Operation): Promise<Verified> => {
       signal.throwIfAborted();
       if (op.kind !== "update_doc") {
@@ -195,7 +214,8 @@ export class WebBackend {
       }
       const before = expected.get(op.path);
       if (!before) stale();
-      const { status, doc } = await applyDocument(this.transport, this.credential, binding.projectId, before, op.text, signal);
+      const { status, doc } = await applyDocument(this.transport, this.credential, binding.projectId, before, op.text, signal,
+        sessions, live => checkReview(input, op.path, live));
       if (status === "verified_with_concurrent_changes") return { status };
       return { status, entry: { path: op.path, kind: "doc", sha256: op.sha256,
         docId: doc.docId, docVersion: doc.version, otType: doc.otType } };
@@ -218,6 +238,8 @@ export class WebBackend {
       }
     } catch {
       throw publicationError(state, publicationId);
+    } finally {
+      sessions.close();
     }
   }
 
@@ -226,7 +248,9 @@ export class WebBackend {
   }
 
   compile(projectId: string, options: RemoteCompileOptions) {
-    return compileRemote(this.transport, this.credential, projectId, options);
+    return compileRemote(this.transport, this.credential, projectId, {
+      ...options, signal: options.signal ?? AbortSignal.timeout(this.config.timeoutSec * 1000),
+    });
   }
 
   syncCode(context: RemoteBuildContext, locate: SourceLocation, signal?: AbortSignal) {

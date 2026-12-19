@@ -7,13 +7,16 @@ import { selectOrigin } from "../overleaf/discovery.js";
 import { OverleafMcpError } from "../overleaf/errors.js";
 import { createIgnoreMatcher, isHardExcludedComponent } from "../overleaf/policy.js";
 import { projectKey, resolveProject } from "../overleaf/project-resolver.js";
-import { reconcile } from "../overleaf/reconcile.js";
-import { scanWorkspace, sha256 } from "../overleaf/snapshot.js";
+import { reconcile, recoverPull } from "../overleaf/reconcile.js";
+import { createSnapshot, scanWorkspace, sha256 } from "../overleaf/snapshot.js";
 import type { ProjectBinding, ProjectIdentity, SourceSnapshot, SyncBackend } from "../overleaf/types.js";
 import { isPathWithin, validateAllowedPath } from "../utils/path-guard.js";
 import type { ToolRuntimeDeps } from "./shared.js";
 
-export type Project = ProjectIdentity & { binding?: ProjectBinding };
+export type Project = ProjectIdentity & {
+  binding?: ProjectBinding;
+  pullRecovery?: Awaited<ReturnType<typeof recoverPull>>;
+};
 
 export async function projectFor(
   deps: ToolRuntimeDeps, input: string, profile?: string, backend?: SyncBackend,
@@ -26,7 +29,23 @@ export async function projectFor(
       profile ?? config.defaultProfile);
     config = { ...config, baseUrl };
   }
-  return resolveProject(input, config, bindings);
+  return recoverProject(deps, resolveProject(input, config, bindings));
+}
+
+export async function recoverProject(deps: ToolRuntimeDeps, project: Project): Promise<Project> {
+  const binding = project.binding;
+  if (binding && deps.state.pendingPull(binding).length) {
+    // Recover before any scan can mistake a missing target for a local deletion
+    // or reject the still-linked staging file. A live writer keeps its lock.
+    const release = deps.state.acquireProjectLock(project);
+    try {
+      const pullRecovery = await recoverPull(localPath(deps, binding), { state: deps.state, binding });
+      return { ...project, pullRecovery };
+    } finally {
+      release();
+    }
+  }
+  return project;
 }
 
 export async function gitFor(deps: ToolRuntimeDeps, binding: ProjectBinding) {
@@ -131,6 +150,17 @@ export function scanLocal(deps: ToolRuntimeDeps, info: ReturnType<typeof workspa
   return scanWorkspace(deps.config.homeDir, info.localRoot, info.key, info.policy, { storeBlobs });
 }
 
+/** Compare remote build identities using Web document bytes. Local builds,
+ * Git workspaces and non-document assets retain their exact byte identity. */
+export function buildComparison(
+  local: SourceSnapshot | undefined, info: ReturnType<typeof workspaceInfo>, target: string | undefined,
+) {
+  if (target !== "remote" || info.policy.syncBackend !== "web" || !local?.entries.some(e => e.webTextSha256)) return local;
+  const docs = new Set(info.base.filter(e => e.kind === "doc").map(e => e.path));
+  return createSnapshot(local.projectKey, "web", local.entries.map(e =>
+    e.webTextSha256 && docs.has(e.path) ? { ...e, sha256: e.webTextSha256 } : e));
+}
+
 async function compareSnapshot<T extends SourceSnapshot & { root?: string }>(
   deps: ToolRuntimeDeps, binding: ProjectBinding, remote: T, storeBlobs: boolean,
 ) {
@@ -144,12 +174,12 @@ async function compareSnapshot<T extends SourceSnapshot & { root?: string }>(
 /** Remote builds always observe the Web project, independent of the source backend. */
 export async function compareSources(
   deps: ToolRuntimeDeps, binding: ProjectBinding, web: WebBackend, signal: AbortSignal,
-  options: { publish?: boolean; storeBlobs?: boolean; verifyIfPresent?: string[] } = {},
+  options: { publish?: boolean; review?: boolean; storeBlobs?: boolean; verifyIfPresent?: string[] } = {},
 ) {
   // Resolve versions selectively for outgoing documents, including non-root edits.
-  const local = options.publish ? await scanLocal(deps, workspaceInfo(deps, binding)) : undefined;
+  const local = options.publish || options.review ? await scanLocal(deps, workspaceInfo(deps, binding)) : undefined;
   const remote = await web.snapshot(binding.projectId, {
-    policy: binding, verifyRoot: true, signal, local, verifyIfPresent: options.verifyIfPresent,
+    policy: binding, verifyRoot: true, signal, local, reviewOnly: !options.publish, verifyIfPresent: options.verifyIfPresent,
   });
   return compareSnapshot(deps, binding, remote, !!options.storeBlobs);
 }
@@ -157,7 +187,7 @@ export async function compareSources(
 /** Git fetches and all mutation paths are serialized by the caller's canonical project lock. */
 export async function compareSync(
   deps: ToolRuntimeDeps, binding: ProjectBinding, signal: AbortSignal,
-  mode: "pull" | "preview" | "publish" | "status",
+  mode: "pull" | "preview" | "publish" | "status", review = false,
 ) {
   const recovery = deps.state.recoveryOperations(projectKey(binding));
   if (mode === "pull" && recovery.some(op => (op.kind === "git_push") !== (binding.syncBackend === "git"))) {
@@ -176,7 +206,7 @@ export async function compareSync(
   }
   const backend = await webFor(deps, binding, binding.profile);
   const comparison = await compareSources(deps, binding, backend, signal, {
-    publish: mode === "preview" || mode === "publish", storeBlobs: mode === "publish",
+    review, publish: mode === "preview" || mode === "publish", storeBlobs: mode === "publish",
     verifyIfPresent: recovery.map(op => op.path),
   });
   return { transport: "web-ot" as const, backend, recovery, ...comparison };

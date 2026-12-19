@@ -101,6 +101,73 @@ describe("read-only realtime", () => {
 describe("remote compile provenance", () => {
   const compile = () => client.compile(id, { buildDir: homeDir, root: "main.tex", rootDocId: "d1", engine: "pdflatex" });
 
+  it("refuses an explicit override before POST when the joined project uses another compiler", async () => {
+    transport.project.compiler = "xelatex";
+    await expect(compile()).rejects.toMatchObject({
+      code: "CAPABILITY_UNAVAILABLE", details: { requestedEngine: "pdflatex", configuredEngine: "xelatex" },
+      message: expect.stringMatching(/project.*compiler/i),
+    });
+    expect(transport.requests.some(request => request.method === "POST")).toBe(false);
+    expect(transport.closed).toBe(1);
+  });
+
+  it.each([
+    ["timedout", "COMPILE_TIMEOUT"],
+    ["timeout", "COMPILE_TIMEOUT"],
+    ["timed-out", "COMPILE_TIMEOUT"],
+    ["compile-in-progress", "PROJECT_BUSY"],
+    ["project-too-large", "OUTPUT_LIMIT_EXCEEDED"],
+    ["unavailable", "NETWORK_ERROR"],
+    ["terminated", "NETWORK_ERROR"],
+  ])("classifies CLSI %s and keeps the returned build's diagnostics", async (status, code) => {
+    transport.compileStatus = status;
+    await expect(compile()).rejects.toMatchObject({
+      code, details: { status }, ...(code === "PROJECT_BUSY" && { retryable: true }),
+    });
+    expect(readFileSync(join(homeDir, "output.log"), "utf8")).toBe(transport.log);
+    expect(readFileSync(join(homeDir, "output.blg"), "utf8")).toBe("This is BibTeX");
+    expect(transport.requests.filter(request => request.method === "POST")).toHaveLength(1);
+  });
+
+  it("reports project contention without requiring any build identifiers or outputs", async () => {
+    transport.compileStatus = "compile-in-progress";
+    transport.outputs = [];
+    await expect(compile()).rejects.toMatchObject({ code: "PROJECT_BUSY", retryable: true });
+    expect(readdirSync(homeDir)).toEqual([]);
+  });
+
+  it("retains inline diagnostics when the service terminated before producing a manifest", async () => {
+    const request = transport.request.bind(transport);
+    transport.request = async options => {
+      const response = await request(options);
+      if (options.path.endsWith("/compile")) {
+        response.body = Buffer.from(JSON.stringify({ status: "terminated", compilerOutput: "! Timed out." }));
+      }
+      return response;
+    };
+    await expect(compile()).rejects.toMatchObject({ code: "NETWORK_ERROR", details: { status: "terminated" } });
+    expect(readFileSync(join(homeDir, "output.log"), "utf8")).toBe("! Timed out.");
+  });
+
+  it("preserves the diagnostics and classification when a terminated build leaves a truncated PDF", async () => {
+    transport.compileStatus = "terminated";
+    transport.pdf = "";
+    await expect(compile()).rejects.toMatchObject({ code: "NETWORK_ERROR", details: { status: "terminated" } });
+    expect(readFileSync(join(homeDir, "output.log"), "utf8")).toBe(transport.log);
+    expect(readdirSync(homeDir)).not.toContain("output.pdf");
+  });
+
+  it("keeps available logs and the CLSI status when a partial build lost its PDF", async () => {
+    transport.compileStatus = "timedout";
+    const request = transport.request.bind(transport);
+    transport.request = async options => {
+      const response = await request(options);
+      return options.path.includes("/output.pdf") ? { ...response, status: 404 } : response;
+    };
+    await expect(compile()).rejects.toMatchObject({ code: "COMPILE_TIMEOUT" });
+    expect(readdirSync(homeDir).sort()).toEqual(["output.blg", "output.log"]);
+  });
+
   it("blocks the remote POST for unpublished edits unless the divergence is explicitly accepted", async () => {
     const config = loadConfig({ OVERLEAF_MCP_HOME: homeDir });
     const state = new StateStore(config);
@@ -157,7 +224,10 @@ describe("remote compile provenance", () => {
     vi.stubGlobal("fetch", fetch);
     try {
       const web = new WebBackend(new NativeWebTransport(), credential, { homeDir, timeoutSec: 1 });
-      await expect(web.compile(id, { buildDir: homeDir, root: "main.tex", engine: "pdflatex" }))
+      await expect(web.compile(id, {
+        buildDir: homeDir, root: "main.tex", engine: "pdflatex",
+        verifiedProject: { projectKey: credential.origin + "/project/" + id, compiler: "pdflatex" },
+      }))
         .rejects.toMatchObject({ code: "PROTOCOL_UNSUPPORTED" });
       expect(fetch).toHaveBeenCalledTimes(3);
       expect(readdirSync(homeDir)).toEqual([]);

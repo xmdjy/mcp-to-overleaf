@@ -4,7 +4,7 @@ import { MAX_RENDER_PAGES } from "../config.js";
 import { pruneBuilds, readArtifact } from "../latex/artifacts.js";
 import { OverleafMcpError } from "../overleaf/errors.js";
 import { resolveProject } from "../overleaf/project-resolver.js";
-import { scanLocal, webFor, workspaceInfo } from "./project.js";
+import { buildComparison, recoverProject, scanLocal, webFor, workspaceInfo } from "./project.js";
 import { formatErrorResult, formatSuccessResult, readOnlyAnnotations, type ToolRuntimeDeps } from "./shared.js";
 
 const positive = z.number().int().positive().safe();
@@ -36,9 +36,10 @@ export function registerArtifact(server: McpServer, deps: ToolRuntimeDeps) {
       }
       const { profile, workspaceId } = JSON.parse(build.summaryJson);
       const bindings = deps.state.listBindings().filter(b => !workspaceId || b.workspaceId === workspaceId);
-      const project = resolveProject(build.projectKey, deps.config, bindings);
+      const project = await recoverProject(deps, resolveProject(build.projectKey, deps.config, bindings));
       const info = project.binding && workspaceInfo(deps, project.binding);
-      const workspace = info && (info.exists || info.associated) ? await scanLocal(deps, info) : undefined;
+      const workspace = info && (info.exists || info.associated)
+        ? buildComparison(await scanLocal(deps, info), info, build.target) : undefined;
       const tools = args.kind === "pages" ? await deps.capabilities.localStatus?.() : undefined;
       const { data, images } = await readArtifact({
         ...args, build, workspace, homeDir, tools, signal: extra.signal,

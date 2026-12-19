@@ -8,17 +8,17 @@ import { sha256 } from "../src/overleaf/snapshot.js";
 import { MockWebTransport } from "./fixtures/web.js";
 
 describe("text OT wire operations", () => {
-  it("counts UTF-16 units and never splits the common high or low surrogate of two different characters", () => {
-    expect(buildOtOperation("📖😄abc", "📖😅abc")).toEqual([{ p: 2, d: "😄" }, { p: 2, i: "😅" }]);
-    expect(buildOtOperation("😀", "𐈀")).toEqual([{ p: 0, d: "😀" }, { p: 0, i: "𐈀" }]);
+  it("counts UTF-16 units and never splits surrogate pairs retained by a ShareJS edit", () => {
+    expect(buildOtOperation("📖😄abc", "📖xabc")).toEqual([{ p: 2, d: "😄" }, { p: 2, i: "x" }]);
+    expect(buildOtOperation("😀", "𐈀", "history-ot")).toEqual([{ textOperation: ["𐈀", -2] }]);
     expect(buildOtOperation("📖😄abc", "📖😅abc", "history-ot")).toEqual([{ textOperation: [2, "😅", -2, 3] }]);
   });
 
-  it("keeps exact BOM, CRLF and trailing newline bytes", () => {
+  it("keeps BOM and trailing newlines while canonicalizing Web text to LF", () => {
     const before = "\ufeff你好\r\nabc\n";
-    expect(buildOtOperation(before, "\ufeff你好\nabc\n")).toEqual([{ p: 3, d: "\r" }]);
+    expect(buildOtOperation(before, "\ufeff你好\nabc\n")).toEqual([]);
     expect(buildOtOperation(before, before)).toEqual([]);
-    expect(applyOtLocally(before, [{ textOperation: [5, "new", -3, 1] }])).toBe("\ufeff你好\r\nnew\n");
+    expect(applyOtLocally(before, [{ textOperation: [4, "new", -3, 1] }])).toBe("\ufeff你好\nnew\n");
   });
 
   it("rejects invalid operation offsets, contents and incomplete scans", () => {
@@ -47,7 +47,7 @@ const entry = { path: "main.tex", kind: "doc" as const, docId: "d1", sha256: sha
 
 type Response = {
   update: unknown;
-  ack(): void;
+  ack(error?: unknown): void;
   applied(update: unknown): void;
   drop(): void;
   rejected(): void;
@@ -66,7 +66,7 @@ function actOnUpdate(response: (frame: Response, web: MockWebTransport) => void)
       if (packet.type !== "event" || packet.name !== "applyOtUpdate") return send(data);
       response({
         update: packet.args[1],
-        ack: () => frame(encodePacket({ type: "ack", id: packet.id!, args: [] }, "legacy")),
+        ack: error => frame(encodePacket({ type: "ack", id: packet.id!, args: error ? [error] : [] }, "legacy")),
         applied: update => frame(encodePacket({ type: "event", name: "otUpdateApplied", args: [update] }, "legacy")),
         drop: () => socket.emit("error", new Error("connection dropped")),
         rejected: () => frame('5:::{"name":"otUpdateError","args":["rejected",{"doc_id":"d1"}]}'),
@@ -102,7 +102,24 @@ describe("realtime publication", () => {
       applied({ doc: "d1", v: 12, op: [{ p: 5, i: "!" }] });
       setImmediate(rejected);
     });
-    await expect(publish(web)).rejects.toMatchObject({ code: "SYNC_CONFLICT" });
+    await expect(publish(web)).rejects.toMatchObject({ code: "OUTCOME_UNKNOWN", retryable: false });
+    expect(web.joins).toEqual(["d1"]);
+  });
+
+  it("reserves definitive rejection for the applyOtUpdate callback", async () => {
+    const web = actOnUpdate(({ ack }) => ack("update is too large"));
+    await expect(publish(web)).rejects.toMatchObject({ code: "OUTPUT_LIMIT_EXCEEDED" });
+    expect(web.joins).toEqual(["d1"]);
+  });
+
+  it("does not turn a coauthor's pre-ACK broadcast into a correlated rejection", async () => {
+    const web = actOnUpdate(({ rejected, ack }) => { rejected(); ack(); });
+    await expect(publish(web)).rejects.toMatchObject({ code: "OUTCOME_UNKNOWN", retryable: false });
+  });
+
+  it("preserves a rate-limited negative callback as a correlated failure", async () => {
+    const web = actOnUpdate(({ ack }) => ack("TooManyRequests"));
+    await expect(publish(web)).rejects.toMatchObject({ code: "RATE_LIMITED", retryable: true });
     expect(web.joins).toEqual(["d1"]);
   });
 
@@ -116,13 +133,20 @@ describe("realtime publication", () => {
     expect(web.joins).toEqual(["d1"]);
   });
 
-  it("sends the ShareJS content check for non-BMP text using its JS length", async () => {
+  it("rejects supplementary characters before ShareJS sanitization can replace them", async () => {
     const web = new MockWebTransport();
-    await expect(publish(web, "😀中")).resolves.toMatchObject({ status: "verified" });
+    await expect(publish(web, "😀中")).rejects.toMatchObject({ code: "UNSUPPORTED_OT_FORMAT", message: /ShareJS/i });
+    expect(web.otRequests).toEqual([]);
+  });
+
+  it("sends the ShareJS content check using the normalized snapshot's UTF-16 length", async () => {
+    const web = new MockWebTransport();
+    await expect(publish(web, "hello\r\n中\r")).resolves.toMatchObject({ status: "verified" });
+    expect(web.main).toBe("hello\n中\n");
     const frame = web.sent.map(decodePacket).find(p => p.type === "event" && p.name === "applyOtUpdate");
     expect(frame).toMatchObject({ args: ["d1", {
-      doc: "d1", v: 12, op: [{ p: 0, d: "hello" }, { p: 0, i: "😀中" }],
-      hash: "602e345b612ec584aa03e83e8531d285a1458fdb",
+      doc: "d1", v: 12, op: [{ p: 5, i: "\n中\n" }],
+      hash: "a0aaf879cfa22fc2b0a68d344d1fcc7025db2736",
     }] });
   });
 
@@ -156,14 +180,36 @@ describe("realtime publication", () => {
     }
   });
 
-  it("interrupts stalled readback on late explicit rejection", async () => {
+  it("interrupts stalled readback with unknown outcome on late broadcast", async () => {
     const web = actOnUpdate(({ ack, applied, rejected }, remote) => {
       remote.omitDocAck = true;
       ack();
       applied({ doc: "d1", v: 12 });
       setImmediate(rejected);
     });
-    await expect(publish(web)).rejects.toMatchObject({ code: "SYNC_CONFLICT" });
+    await expect(publish(web)).rejects.toMatchObject({ code: "OUTCOME_UNKNOWN", retryable: false });
+    expect(web.closed).toBe(2);
+  });
+
+  it("returns an unknown outcome even if the broadcast is observed only by the readback socket", async () => {
+    const web = new MockWebTransport();
+    const connect = web.connect.bind(web);
+    web.connect = request => {
+      const socket = connect(request);
+      if (web.sockets.length === 2) {
+        const send = socket.send.bind(socket);
+        socket.send = (frame: string) => {
+          const packet = decodePacket(frame);
+          if (packet.type === "event" && packet.name === "joinDoc") {
+            socket.emit("message", Buffer.from('5:::{"name":"otUpdateError","args":["rejected",{"doc_id":"d1"}]}'));
+          }
+          return send(frame);
+        };
+      }
+      return socket;
+    };
+    await expect(publish(web)).rejects.toMatchObject({ code: "OUTCOME_UNKNOWN", retryable: false });
+    expect(web.main).toBe("hello!");
     expect(web.closed).toBe(2);
   });
 

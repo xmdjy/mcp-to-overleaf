@@ -3,7 +3,20 @@ import { sha256 } from "../../../overleaf/snapshot.js";
 import type { SourceEntry, StoredCredential } from "../../../overleaf/types.js";
 import type { WebTransport } from "../transport.js";
 import { RealtimeConnection, UpdateRejected, type JoinedDoc, type ProjectTree } from "./connection.js";
-import { buildOtOperation, replacement } from "./ot.js";
+import { buildOtOperation, normalizeWebText, replacement } from "./ot.js";
+import { PublicationConnections } from "./publication.js";
+
+export function reviewRanges(ranges: unknown) {
+  const data = ranges && typeof ranges === "object" && !Array.isArray(ranges)
+    ? ranges as { comments?: unknown; changes?: unknown } : undefined;
+  const comments = data?.comments, changes = data?.changes;
+  return {
+    comments: Array.isArray(comments) && comments.length > 0,
+    trackedChanges: Array.isArray(changes) && changes.length > 0,
+    complete: !!data && (comments === undefined || Array.isArray(comments)) &&
+      (changes === undefined || Array.isArray(changes)),
+  };
+}
 
 function stale(): never {
   throw new OverleafMcpError("STALE_BASE", "The live document no longer matches the preview.");
@@ -70,39 +83,45 @@ function disjointEdit(before: string, after: string, observed: string) {
 export async function applyDocument(
   transport: WebTransport, credential: StoredCredential, projectId: string, expected: SourceEntry,
   after: string, signal: AbortSignal,
+  sessions?: PublicationConnections, checkReview?: (doc: JoinedDoc) => void,
 ): Promise<{ status: "verified" | "verified_with_concurrent_changes"; doc: JoinedDoc }> {
   if (expected.docVersion === undefined) stale();
-  const writer = await RealtimeConnection.connect(transport, credential, projectId, signal);
+  after = normalizeWebText(after);
+  const batch = sessions ?? new PublicationConnections(transport, credential, projectId, signal);
   try {
-    const { doc: before, operation } = await prepare(writer, await writer.joinProject(), expected, after);
+    const { connection: writer, tree } = await batch.writing();
+    const { doc: before, operation } = await prepare(writer, tree, expected, after);
     writer.assertHealthy();
+    if (writer.treeChanged) stale();
     if (!operation.length) return { status: "verified", doc: before };
+    checkReview?.(before);
 
-    // Keep the submitting connection alive through the independent readback
-    // so a late server rejection cannot be mistaken for a verified write.
+    // Once transmitted, only a rejection correlated to our request is definitive.
+    let reader: RealtimeConnection | undefined;
     try {
       const version = await writer.applyOtUpdate(before, operation, after);
-      const reader = await RealtimeConnection.connect(transport, credential, projectId, writer.failureSignal);
-      try {
-        const doc = await reader.joinDoc(documentId(await reader.joinProject(), expected));
-        writer.assertHealthy();
-        reader.assertHealthy();
-        requireTextFormat(doc);
-        if (doc.docId !== before.docId || doc.otType !== before.otType || doc.version <= version) uncertain();
-        if (doc.text === after) return { status: "verified", doc };
-        if (doc.version > before.version + 1 && disjointEdit(before.text, after, doc.text)) {
-          return { status: "verified_with_concurrent_changes", doc };
-        }
-        uncertain();
-      } finally {
-        reader.close();
+      const readback = await batch.readback();
+      reader = readback.connection;
+      reader.startReadback();
+      const doc = await reader.joinDoc(documentId(readback.tree, expected));
+      writer.assertHealthy();
+      reader.assertHealthy();
+      requireTextFormat(doc);
+      if (writer.treeChanged || reader.treeChanged || doc.docId !== before.docId ||
+          doc.otType !== before.otType || doc.version <= version) uncertain();
+      if (doc.text === after) return { status: "verified", doc };
+      if (doc.version > before.version + 1 && disjointEdit(before.text, after, doc.text)) {
+        return { status: "verified_with_concurrent_changes", doc };
       }
-    } catch {
-      const reason = writer.failureSignal.reason;
-      if (reason instanceof UpdateRejected) throw reason;
       return uncertain();
+    } catch (error) {
+      if (error instanceof UpdateRejected) throw error;
+      return uncertain();
+    } finally {
+      reader?.finishUpdate();
+      writer.finishUpdate();
     }
   } finally {
-    writer.close();
+    if (!sessions) batch.close();
   }
 }

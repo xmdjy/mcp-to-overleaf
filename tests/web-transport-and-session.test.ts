@@ -2,6 +2,17 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { NativeWebTransport } from "../src/backends/web/transport.js";
 import { verifyWebSession, webAuthState } from "../src/backends/web/session.js";
 import { listProjects } from "../src/backends/web/projects.js";
+import { RealtimeConnection } from "../src/backends/web/realtime/connection.js";
+import { MockWebTransport } from "./fixtures/web.js";
+
+// Exercise NativeWebTransport's actual upgrade arguments without a listener.
+vi.mock("ws", async () => {
+  const { EventEmitter } = await import("node:events");
+  return { default: class extends EventEmitter {
+    constructor(readonly url: URL, readonly options: object) { super(); }
+    terminate() { this.emit("close"); }
+  } };
+});
 
 const origin = "https://ce.example.org";
 const credential = {
@@ -27,6 +38,94 @@ function wire(...responses: Response[]) {
   return calls;
 }
 afterEach(() => vi.unstubAllGlobals());
+
+describe("session cookies", () => {
+  it("forwards the native handshake's sticky cookie only on the matching WebSocket path", async () => {
+    const transport = new NativeWebTransport();
+    const headers = new Headers();
+    headers.append("Set-Cookie", "GCLB=new; Path=/; Secure; HttpOnly");
+    headers.append("Set-Cookie", "affinity=a; Path=/socket.io/1; Secure");
+    headers.append("Set-Cookie", "secret=other; Path=/private");
+    wire(new Response("sid:30:30:websocket", { headers }));
+    const req = { origin, headers: { Cookie: credential.cookie } };
+    await transport.request({ ...req, path: "/socket.io/1/" });
+    expect(transport.connect({ ...req, path: "/socket.io/1/websocket/sid" })).toMatchObject({
+      options: { followRedirects: false, origin, headers: { Cookie: "overleaf.sid=fake; GCLB=new; affinity=a" } },
+    });
+    expect(transport.connect({ ...req, path: "/socket.io/10" })).toMatchObject({
+      options: { headers: { Cookie: "overleaf.sid=fake; GCLB=new" } },
+    });
+    expect(() => transport.connect({ ...req, path: "//ce.example.org:8443/socket.io/1" }))
+      .toThrow(expect.objectContaining({ code: "POLICY_DENIED" }));
+    transport.close();
+  });
+
+  it("updates sticky cookies from the dashboard and handshake before opening each socket", async () => {
+    const transport = new MockWebTransport();
+    const request = transport.request.bind(transport);
+    let index = 0;
+    transport.request = async input => {
+      const response = await request(input);
+      if (input.path === "/project") {
+        response.headers.append("Set-Cookie", "GCLB=dashboard; Path=/; Secure; HttpOnly");
+        response.headers.append("Set-Cookie", "dashboardOnly=private; Path=/project");
+      } else {
+        response.headers.append("Set-Cookie", "GCLB=socket" + ++index + "; Secure; Path=/");
+        response.headers.append("Set-Cookie", "route=id==; Path=/socket.io");
+        response.headers.append("Set-Cookie", "other=secret; Domain=foreign.invalid; Path=/");
+      }
+      return response;
+    };
+    await verifyWebSession(transport, credential);
+    for (let i = 1; i <= 2; i++) {
+      const conn = await RealtimeConnection.connect(transport, credential, transport.projectId, AbortSignal.timeout(1000));
+      await conn.joinProject();
+      conn.close();
+      expect(transport.sockets.at(-1)?.headers?.Cookie).toBe("overleaf.sid=fake; GCLB=socket" + i + "; route=id==");
+    }
+    expect(transport.requests[1].headers?.Cookie).toBe("overleaf.sid=fake; GCLB=dashboard");
+    expect(transport.requests[2].headers?.Cookie).toBe("overleaf.sid=fake; GCLB=socket1; route=id==");
+    expect(credential.cookie).toBe("overleaf.sid=fake; GCLB=lb");
+  });
+
+  it("keeps redirect cookies within the original origin, port and session, honoring deletion and expiry", async () => {
+    const transport = new NativeWebTransport();
+    const response = (values: string[]) => new Response("", { headers: values.map(v => ["Set-Cookie", v]) });
+    const calls = wire(
+      new Response(null, { status: 307, headers: { location: "/next", "Set-Cookie": "GCLB=fresh; Path=/" } }),
+      response(["route=one; Path=/", "bad=secret; Domain=evil.test; Path=/"]),
+      new Response(""), new Response(""),
+      response(["route=; Max-Age=0; Path=/", "GCLB=expired; Expires=Wed, 21 Oct 2015 07:28:00 GMT; Path=/"]),
+      new Response(""),
+    );
+    const req = { origin, path: "/project", headers: { Cookie: credential.cookie } };
+    await transport.request(req);
+    await transport.request({ ...req, origin: origin + ":8443" });
+    await transport.request({ ...req, headers: { Cookie: "overleaf.sid=other" } });
+    await transport.request(req);
+    await transport.request(req);
+    expect(calls.map(c => c.headers.get("cookie"))).toEqual([
+      credential.cookie, "overleaf.sid=fake; GCLB=fresh", credential.cookie, "overleaf.sid=other",
+      "overleaf.sid=fake; GCLB=fresh; route=one", "overleaf.sid=fake",
+    ]);
+  });
+
+  it("bounds cookie accumulation and rejects oversized cookie values", async () => {
+    const transport = new NativeWebTransport();
+    const headers = new Headers();
+    headers.append("Set-Cookie", "oversized=" + "x".repeat(4200));
+    for (let i = 0; i < 128; i++) headers.append("Set-Cookie", "sticky" + i + "=" + "x".repeat(512));
+    const calls = wire(new Response("", { headers }), new Response(""));
+    const req = { origin, path: "/project", headers: { Cookie: credential.cookie } };
+    await transport.request(req);
+    await transport.request(req);
+    const cookie = calls[1].headers.get("Cookie")!;
+    expect(cookie).toContain("overleaf.sid=fake");
+    expect(cookie).toContain("sticky");
+    expect(cookie).not.toContain("oversized");
+    expect(cookie.length).toBeLessThanOrEqual(16384);
+  });
+});
 
 describe("origin-locked web transport", () => {
   const transport = new NativeWebTransport();
@@ -63,6 +162,7 @@ describe("origin-locked web transport", () => {
     [302, { location: "/login?next=/project" }, "", "AUTH_EXPIRED", "expired"],
     [401, {}, "", "AUTH_EXPIRED", "expired"],
     [403, {}, "", "ACCESS_DENIED", "denied"],
+    [403, {}, '{"error":"TooManyRequests"}', "RATE_LIMITED", "unavailable"],
     [429, {}, "", "RATE_LIMITED", "unavailable"],
     [403, { "cf-mitigated": "challenge" }, "", "CHALLENGE_REQUIRED", "challenge"],
     [200, {}, "<html><title>Just a moment...</title></html>", "CHALLENGE_REQUIRED", "challenge"],

@@ -41,6 +41,12 @@ const schema = `
   CREATE TABLE IF NOT EXISTS workspace_sync (
     projectKey TEXT PRIMARY KEY, workspaceId TEXT NOT NULL, remoteRoot TEXT
   ) STRICT;
+  CREATE TABLE IF NOT EXISTS pull_intents (
+    projectKey TEXT NOT NULL, workspaceId TEXT NOT NULL, alias TEXT NOT NULL, localRoot TEXT,
+    path TEXT NOT NULL, stage TEXT NOT NULL,
+    stageId TEXT NOT NULL, incomingId TEXT NOT NULL, previousId TEXT, previousHash TEXT,
+    entryJson TEXT, remoteRoot TEXT, remoteCompiler TEXT, PRIMARY KEY(projectKey, path)
+  ) STRICT;
   CREATE TABLE IF NOT EXISTS project_locks (
     origin TEXT NOT NULL, projectId TEXT NOT NULL, pid INTEGER NOT NULL,
     owner TEXT NOT NULL UNIQUE, acquiredAt INTEGER NOT NULL, PRIMARY KEY(origin, projectId)
@@ -49,6 +55,10 @@ const schema = `
     changeSetId TEXT PRIMARY KEY, projectKey TEXT NOT NULL, direction TEXT NOT NULL,
     transport TEXT NOT NULL, planJson TEXT NOT NULL, expiresAt INTEGER NOT NULL,
     consumedAt INTEGER, publicationId TEXT
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS change_set_warnings (
+    changeSetId TEXT NOT NULL REFERENCES change_sets(changeSetId) ON DELETE CASCADE,
+    path TEXT NOT NULL, code TEXT NOT NULL, PRIMARY KEY(changeSetId, code, path)
   ) STRICT;
   CREATE TABLE IF NOT EXISTS publications (
     publicationId TEXT PRIMARY KEY, projectKey TEXT NOT NULL,
@@ -72,6 +82,17 @@ const schema = `
 `;
 
 type StateConfig = Pick<Config, "homeDir" | "changeSetTtlMs" | "buildTtlMs">;
+export interface PullIntent {
+  path: string;
+  stage: string;
+  stageId: string;
+  incomingId: string;
+  previousId?: string;
+  previousHash?: string;
+  remote?: SourceEntry;
+  remoteRoot?: string;
+  remoteCompiler?: string;
+}
 type Row = Record<string, SQLOutputValue>;
 type BindingRow = Omit<ProjectBinding, "roots" | "include" | "exclude"> &
   Record<"roots" | "include" | "exclude", string>;
@@ -100,6 +121,7 @@ const metadataFields = new Set([
   "direction",
   "transport",
   "sha256",
+  "webTextSha256",
   "baseBlobId",
   "docId",
   "docVersion",
@@ -300,6 +322,7 @@ export class StateStore {
   }
 
   assertWorkspaceAvailable(binding: ProjectBinding): void {
+    this.assertPullOwner(binding);
     for (const other of this.listBindings()) {
       if (other.alias === binding.alias) continue;
       const a = binding.localRoot, b = other.localRoot;
@@ -365,6 +388,11 @@ export class StateStore {
 
   private invalidate(binding: ProjectBinding, resetBase: boolean): void {
     const key = projectKey(binding);
+    if (this.pendingPull(binding).length) {
+      throw new OverleafMcpError("PARTIAL_WRITE", "Recover the interrupted pull before changing the binding.", {
+        nextAction: "Open the bound workspace with overleaf_status to recover the interrupted files.",
+      });
+    }
     const association = this.getWorkspaceSync(key);
     if (association && association.workspaceId !== binding.workspaceId) return;
     this.run("DELETE FROM change_sets WHERE projectKey=? AND consumedAt IS NULL", key);
@@ -421,12 +449,55 @@ export class StateStore {
     return this.one("SELECT workspaceId,remoteRoot,remoteCompiler FROM workspace_sync WHERE projectKey=?", key);
   }
 
+  // A first materialization can stop before workspace_sync exists. The
+  // outstanding intent reserves the project for the original destination.
+  private assertPullOwner(binding: ProjectBinding) {
+    if (this.one(`SELECT 1 FROM pull_intents WHERE projectKey=?
+        AND (workspaceId<>? OR alias<>? OR localRoot IS NOT ?) LIMIT 1`,
+        projectKey(binding), binding.workspaceId, binding.alias, binding.localRoot ?? null)) {
+      throw new OverleafMcpError("WORKSPACE_BUSY", "Another workspace needs pull recovery for this project.");
+    }
+  }
+
+  // Persist both inode identities and hashes before any rename. The staging
+  // basename is relative to the target's parent in the authorized workspace.
+  beginPullFile(binding: ProjectBinding, intent: PullIntent) {
+    const { path, stage, stageId, incomingId, previousId, previousHash, remote, remoteRoot, remoteCompiler } = intent;
+    this.transaction(() => {
+      this.assertPullOwner(binding);
+      this.run(
+        `INSERT INTO pull_intents
+          (projectKey,workspaceId,alias,localRoot,path,stage,stageId,incomingId,previousId,previousHash,entryJson,remoteRoot,remoteCompiler)
+          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        projectKey(binding), binding.workspaceId, binding.alias, binding.localRoot ?? null,
+        validateProjectRelativePath(path), stage, stageId, incomingId, previousId ?? null, previousHash ?? null,
+        remote ? metadataJson(JSON.stringify(remote)) : null, remoteRoot ?? null, remoteCompiler ?? null,
+      );
+    });
+  }
+
+  pendingPull(binding: ProjectBinding): PullIntent[] {
+    this.assertPullOwner(binding);
+    return this.all<Omit<PullIntent, "remote"> & { entryJson?: string }>(
+      `SELECT path,stage,stageId,incomingId,previousId,previousHash,entryJson,remoteRoot,remoteCompiler
+        FROM pull_intents WHERE projectKey=? AND workspaceId=? AND alias=? AND localRoot IS ? ORDER BY path`,
+      projectKey(binding), binding.workspaceId, binding.alias, binding.localRoot ?? null,
+    ).map(({ entryJson, ...row }) => ({ ...row, remote: entryJson ? JSON.parse(entryJson) : undefined }));
+  }
+
+  clearPullFile(binding: ProjectBinding, intent: PullIntent) {
+    this.run(`DELETE FROM pull_intents WHERE projectKey=? AND workspaceId=? AND alias=? AND localRoot IS ?
+      AND path=? AND stageId=?`,
+      projectKey(binding), binding.workspaceId, binding.alias, binding.localRoot ?? null, intent.path, intent.stageId);
+  }
+
   recordPull(
     binding: ProjectBinding, root: string | undefined, verified: SourceEntry[], removed: string[],
-    reconciled: string[] = [], remoteCompiler?: string,
+    reconciled: string[] = [], remoteCompiler?: string, completed?: PullIntent,
   ): void {
     const key = projectKey(binding);
     this.transaction(() => {
+      this.assertPullOwner(binding);
       const current = this.getBinding(binding.alias);
       if (!current || current.workspaceId !== binding.workspaceId || current.localRoot !== binding.localRoot ||
           current.syncBackend !== binding.syncBackend || projectKey(current) !== key) {
@@ -455,6 +526,7 @@ export class StateStore {
       if (reconciled.length) {
         this.run("DELETE FROM change_sets WHERE projectKey=? AND direction='publish' AND consumedAt IS NULL", key);
       }
+      if (completed) this.clearPullFile(binding, completed);
     });
   }
 
@@ -511,6 +583,18 @@ export class StateStore {
       record.expiresAt,
     );
     return record;
+  }
+
+  // Warnings are cumulative observations, independent of the deterministic
+  // content plan. Store paths and codes only, never review contents.
+  addWarning(id: string, path: string, code: "REVIEW_METADATA_AT_RISK" | "ASSET_UPLOAD_RISK"): void {
+    this.run("INSERT OR IGNORE INTO change_set_warnings(changeSetId,path,code) VALUES(?,?,?)",
+      id, validateProjectRelativePath(path), code);
+  }
+
+  listWarnings(id: string) {
+    return this.all<{ path: string; code: string }>(
+      "SELECT path,code FROM change_set_warnings WHERE changeSetId=? ORDER BY path", id);
   }
 
   getChangeSet(id: string): ChangeSetRecord | undefined {
@@ -623,6 +707,9 @@ export class StateStore {
     entry?: SourceEntry,
   ): void {
     this.transaction(() => {
+      // Unconfirmed sends must remain blocking even if a caller mislabeled a failure.
+      if (status === "failed" && errorCode === "OUTCOME_UNKNOWN") status = "unknown";
+      if (status === "unknown") errorCode = "OUTCOME_UNKNOWN";
       const op = this.one<PublicationOpRecord>(
         "SELECT * FROM publication_ops WHERE publicationId=? AND opIndex=?", id, index,
       );

@@ -41,6 +41,16 @@ describe("local compilation", () => {
     rmSync(config.homeDir, { force: true, recursive: true });
   });
 
+  it("does not report a requested remote engine as an observation without compiler metadata or a banner", async () => {
+    const runner = new CompileRunner(config, state);
+    const summary = await runner.run({
+      ...input, target: "remote", localDiverged: false, remote: async () => ({ status: "error" }),
+    });
+    expect(summary).toMatchObject({
+      requestedEngine: "pdflatex", observedEngine: "unknown", engineSource: "unknown", engine: "unknown",
+    });
+  });
+
   it.each(["latexmk", "docker", "tectonic"] as const)("refuses %s before starting any process when policy disables local builds", async target => {
     const run = vi.fn();
     const runner = new CompileRunner({ ...config, allowLocalCompile: false }, state, run);

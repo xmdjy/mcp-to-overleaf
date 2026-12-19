@@ -4,7 +4,8 @@ import { OverleafMcpError } from "../../overleaf/errors.js";
 import { sha256 } from "../../overleaf/snapshot.js";
 import type { SourceEntry, StoredCredential } from "../../overleaf/types.js";
 import { assertNoCaseCollisions, validateProjectRelativePath } from "../../utils/path-guard.js";
-import { RealtimeConnection, type ProjectTree } from "./realtime/connection.js";
+import type { ProjectTree } from "./realtime/connection.js";
+import type { JoinedProject, PublicationConnections } from "./realtime/publication.js";
 import { sessionHeaders } from "./session.js";
 import type { WebRequest, WebTransport } from "./transport.js";
 
@@ -41,7 +42,7 @@ export function checkEntityWrite(op: EntityWrite, tree: ProjectTree, allowAssetO
       const ext = posix.extname(path);
       const versioned = path.slice(0, path.length - ext.length) + "-v2" + ext;
       throw new OverleafMcpError("POLICY_DENIED", "Existing binary asset replacement requires explicit consent.", {
-        nextAction: `Use a new versioned filename such as ${versioned}, or set allowAssetOverwrite to true.`,
+        nextAction: `Use a collision-resistant versioned filename such as ${versioned}, or set allowAssetOverwrite to true.`,
       });
     }
   } else {
@@ -68,24 +69,47 @@ export class EntityWriter {
     private readonly csrfToken: string,
     private readonly folders: Map<string, string>,
     private readonly signal: AbortSignal,
+    private readonly sessions: PublicationConnections,
     private readonly allowAssetOverwrite?: boolean,
   ) {}
 
   // Upload is an unconditional upsert. Check both identity and contents at the last possible point.
   private async checkTarget(op: EntityWrite, parent: string) {
-    const conn = await RealtimeConnection.connect(this.transport, this.credential, this.projectId, this.signal);
-    try {
-      const tree = await conn.joinProject();
-      checkEntityWrite(op, tree, this.allowAssetOverwrite);
-      if (tree.folderIds.get(parent) !== this.folders.get(parent) || (parent && !this.folders.has(parent))) stale();
-      if (op.kind === "upload_asset" && op.previous) {
-        await verifyAsset(this.transport, this.credential, this.projectId, op.previous, this.signal);
-      } else {
-        assertNoCaseCollisions([...tree.folders, ...tree.entities.map(e => e.path), op.path]);
-      }
-    } finally {
-      conn.close();
+    const { connection, tree } = await this.sessions.writing();
+    checkEntityWrite(op, tree, this.allowAssetOverwrite);
+    if (tree.folderIds.get(parent) !== this.folders.get(parent) || (parent && !this.folders.has(parent))) stale();
+    if (op.kind === "upload_asset" && op.previous) {
+      await verifyAsset(this.transport, this.credential, this.projectId, op.previous, this.signal);
+    } else {
+      assertNoCaseCollisions([...tree.folders, ...tree.entities.map(e => e.path), op.path]);
     }
+    return connection;
+  }
+
+  // A matching event on an independent channel confirms the new path and ID.
+  // Use a fresh tree instead for overwrites, missing or ambiguous notifications.
+  private confirmAddition({ connection, tree }: JoinedProject, op: EntityWrite, id: string, parentId?: string) {
+    if (!parentId || (op.kind === "upload_asset" && op.previous)) return false;
+    const event = connection.onlyTreeChange;
+    const names = {
+      create_folder: ["reciveNewFolder", "newFolder"],
+      create_doc: ["reciveNewDoc", "newDoc"],
+      upload_asset: ["reciveNewFile", "newFile"],
+    }[op.kind];
+    if (!event || !names.includes(event.name) || event.args[0] !== parentId) return false;
+    const entity = event.args[1] as { _id?: unknown; name?: unknown } | undefined;
+    if (entity?._id !== id || entity.name !== posix.basename(op.path)) return false;
+    if (tree.entities.some(e => e.path === op.path || (e.kind === "doc" ? e.docId : e.fileId) === id) ||
+        tree.folders.includes(op.path) || [...tree.folderIds.values()].includes(id)) return false;
+    const path = op.path;
+    if (op.kind === "create_folder") {
+      tree.folders.push(path);
+      tree.folderIds.set(path, id);
+    } else {
+      tree.entities.push(op.kind === "create_doc" ? { path, kind: "doc", docId: id } : { path, kind: "file", fileId: id });
+    }
+    connection.resetTreeChange();
+    return true;
   }
 
   private async post(op: EntityWrite, parentId?: string): Promise<string> {
@@ -133,34 +157,33 @@ export class EntityWriter {
   async execute(op: EntityWrite): Promise<SourceEntry | undefined> {
     const { kind, path } = op;
     const parent = parentPath(path);
-    await this.checkTarget(op, parent);
+    const connection = await this.checkTarget(op, parent);
+    connection.assertHealthy();
+    if (connection.treeChanged) stale();
     this.signal.throwIfAborted();
     const id = await this.post(op, this.folders.get(parent));
 
     // A 2xx alone cannot establish that the intended entity exists under the expected path.
     try {
-      const conn = await RealtimeConnection.connect(this.transport, this.credential, this.projectId, this.signal);
-      try {
-        const tree = await conn.joinProject();
-        if (kind === "create_folder") {
-          if (tree.folderIds.get(path) !== id) unknown();
-          this.folders.set(path, id);
-          return;
-        }
-        const entity = tree.entities.find(e => e.path === path);
-        if (kind === "upload_asset") {
-          if (entity?.kind !== "file" || entity.fileId !== id) unknown();
-          const entry = { ...entity, sha256: sha256(op.bytes) };
-          await verifyAsset(this.transport, this.credential, this.projectId, entry, this.signal);
-          return entry;
-        }
-        if (entity?.kind !== "doc" || entity.docId !== id) unknown();
-        const doc = await conn.joinDoc(id);
-        if (doc.text !== "") unknown();
-        return { ...entity, sha256: sha256(""), docVersion: doc.version, otType: doc.otType };
-      } finally {
-        conn.close();
+      const { connection: conn, tree } = await this.sessions.afterPost(project =>
+        this.confirmAddition(project, op, id, this.folders.get(parent)));
+      if (kind === "create_folder") {
+        if (tree.folderIds.get(path) !== id) unknown();
+        this.folders.set(path, id);
+        return;
       }
+      const entity = tree.entities.find(e => e.path === path);
+      if (kind === "upload_asset") {
+        if (entity?.kind !== "file" || entity.fileId !== id) unknown();
+        const entry = { ...entity, sha256: sha256(op.bytes) };
+        await verifyAsset(this.transport, this.credential, this.projectId, entry, this.signal);
+        if (conn.treeChanged) unknown();
+        return entry;
+      }
+      if (entity?.kind !== "doc" || entity.docId !== id) unknown();
+      const doc = await conn.joinDoc(id);
+      if (doc.text !== "" || conn.treeChanged) unknown();
+      return { ...entity, sha256: sha256(""), docVersion: doc.version, otType: doc.otType };
     } catch {
       unknown();
     }

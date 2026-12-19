@@ -18,6 +18,14 @@ export interface RawBuildResult {
   compilerVersion?: string;
   compilerOutput?: string;
   engine?: string;
+  configuredEngine?: string;
+}
+
+/** A failed compiler service can still return build-scoped diagnostic files. */
+export class CompileErrorWithOutputs extends OverleafMcpError {
+  constructor(error: OverleafMcpError, readonly result: RawBuildResult) {
+    super(error.code, error.message, error);
+  }
 }
 
 export type CompileAdapter = (args: {
@@ -39,6 +47,8 @@ interface TargetOptions {
 
 export interface CompileRequest extends TargetOptions {
   snapshot: SourceSnapshot;
+  /** Caller preference before manuscript detection. */
+  requestedEngine?: string;
   localDiverged: boolean;
   allowDivergedRemote?: boolean;
   root: string;
@@ -127,7 +137,7 @@ function cancelled(): never {
 
 // Some Web deployments report only an output manifest. In that case the
 // first TeX log line can identify the actual toolchain used for this build.
-function toolchain(raw: RawBuildResult, log: string, requested: string) {
+function toolchain(raw: RawBuildResult, log: string, localEngine?: string) {
   const banner = log.match(/^This is (pdfTeX|XeTeX|Lua(?:HB)?TeX), Version ([\d.-]{1,80})/);
   const engines: Record<string, string> = {
     pdfTeX: "pdflatex",
@@ -135,8 +145,10 @@ function toolchain(raw: RawBuildResult, log: string, requested: string) {
     LuaTeX: "lualatex",
     LuaHBTeX: "lualatex",
   };
+  const observedEngine = raw.engine ?? (banner && engines[banner[1]]) ?? raw.configuredEngine ?? localEngine ?? "unknown";
   return {
-    engine: raw.engine ?? (banner && engines[banner[1]]) ?? requested,
+    observedEngine,
+    engineSource: raw.engine ? "compiler" : banner ? "log" : raw.configuredEngine ? "project" : localEngine ? "local" : "unknown",
     compilerVersion: raw.compilerVersion ?? banner?.[2] ?? "unknown",
   };
 }
@@ -273,13 +285,23 @@ export class CompileRunner {
     const buildSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
     const directory = await createBuildDirectory(homeDir);
     const { buildId, buildDir } = directory;
+    const requestedEngine = request.requestedEngine ?? request.engine;
+    let failure: OverleafMcpError | undefined;
+    let retained = false;
     try {
       const raw = target === "remote"
-        ? await (request.remote ?? noCompiler)({ buildDir, root, engine: request.engine, signal: buildSignal })
+        ? await (request.remote ?? noCompiler)({ buildDir, root, engine: requestedEngine, signal: buildSignal })
+          .catch(error => {
+            if (!(error instanceof CompileErrorWithOutputs)) throw error;
+            failure = error;
+            return error.result;
+          })
         : await this.compileLocal(target, request, root, buildDir, buildSignal);
       if (buildSignal.aborted) cancelled();
       const logs = await readLogs(buildDir);
-      const { engine, compilerVersion } = toolchain(raw, logs.log, request.engine);
+      const { observedEngine: engine, engineSource, compilerVersion } = toolchain(
+        raw, logs.log, target === "remote" || target === "tectonic" ? undefined : engineName(request.engine),
+      );
       const buildIdentityHash = sha256(JSON.stringify([snapshot.manifestHash, root, engine, compilerVersion, target]));
       const prefix = join(buildDir, "src") + sep;
       function logicalPaths(text: string) {
@@ -308,6 +330,8 @@ export class CompileRunner {
       const { detection, rootSource, candidates, candidatesTruncated } = request;
       const summary = {
         ...details, backend: snapshot.backend, compilerVersion, sourceVerification, localDiverged, pdfPath: outputPdf(buildDir),
+        requestedEngine, configuredEngine: raw.configuredEngine, observedEngine: engine, engineSource,
+        errorCode: failure?.code,
         ...analysis, ...preview, dockerImage, detection, rootSource, candidates, candidatesTruncated,
       };
       await writeSummary(buildDir, summary);
@@ -324,9 +348,18 @@ export class CompileRunner {
         }),
         remoteContextJson: raw.remoteContext && JSON.stringify(raw.remoteContext),
       });
+      retained = true;
       await pruneBuilds(homeDir, expired);
+      if (failure) {
+        throw new OverleafMcpError(failure.code, failure.message, {
+          retryable: failure.retryable,
+          nextAction: [failure.nextAction, "Read diagnostics with overleaf_artifact for build " + buildId + "."].filter(Boolean).join(" "),
+          details: { ...failure.details, buildId, requestedEngine, observedEngine: engine, errors, warnings },
+        });
+      }
       return summary;
     } catch (error) {
+      if (retained) throw error;
       await pruneBuilds(homeDir, [directory]);
       if (signal?.aborted) cancelled();
       if (timeout.aborted || (error instanceof OverleafMcpError && error.code === "TIMEOUT")) {

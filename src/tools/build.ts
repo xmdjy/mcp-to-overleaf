@@ -2,6 +2,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { CompileRunner, noCompiler, type CompileAdapter } from "../latex/compiler.js";
 import { OverleafMcpError } from "../overleaf/errors.js";
+import { reconcile } from "../overleaf/reconcile.js";
 import { validateProjectRelativePath } from "../utils/path-guard.js";
 import { createSnapshot } from "../overleaf/snapshot.js";
 import type { ProjectBinding, SourceSnapshot } from "../overleaf/types.js";
@@ -35,7 +36,7 @@ async function remoteSource(deps: ToolRuntimeDeps, binding: ProjectBinding, sign
     const { root } = options;
     const rootDocId = remote.entries.find(e => e.path === root)?.docId;
     if (!rootDocId) throw new OverleafMcpError("INVALID_ARGS", "The requested root is not a remote source document.");
-    const raw = await web.compile(binding.projectId, { ...options, rootDocId });
+    const raw = await web.compile(binding.projectId, { ...options, rootDocId, verifiedProject: remote });
     // Web compile has no source-revision pin. Keep the outputs even on a race.
     try {
       const after = await web.snapshot(binding.projectId, {
@@ -67,8 +68,11 @@ async function workspaceSource(deps: ToolRuntimeDeps, binding: ProjectBinding, s
   if (info.useWorkspace) {
     const snapshot = await scanLocal(deps, info, true);
     const base = createSnapshot(info.key, binding.syncBackend, info.base);
+    const localDiverged = info.associated && (binding.syncBackend === "web"
+      ? reconcile(info.base, snapshot, base, { associated: true }).some(change => change.status !== "converged")
+      : snapshot.snapshotId !== base.snapshotId);
     return {
-      snapshot, localDiverged: info.associated && snapshot.snapshotId !== base.snapshotId,
+      snapshot, localDiverged,
       workspace: { rootDoc: info.rootDoc, compiler: info.compiler },
     };
   }
@@ -141,7 +145,7 @@ export function registerBuild(server: McpServer, deps: ToolRuntimeDeps) {
         await progress(1, 3, "Compiling " + manuscript.root + " with " + target);
         const summary = await runner.run({
           ...manuscript, target, snapshot: source.snapshot, localDiverged: source.localDiverged,
-          engine: manuscript.detection.engine, bibliography: manuscript.detection.bibliography,
+          engine: manuscript.detection.engine, requestedEngine: args.engine ?? "auto", bibliography: manuscript.detection.bibliography,
           profile: binding.profile, workspaceId: binding.workspaceId, allowDivergedRemote: args.allowDivergedRemote,
           pageLimit: args.pageLimit, signal: extra.signal, timeoutSec: args.timeoutSec,
           remote: source.remote, progress: message => progress(2, 3, message),

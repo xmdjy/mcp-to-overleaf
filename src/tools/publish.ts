@@ -3,7 +3,7 @@ import { z } from "zod";
 import { OverleafMcpError } from "../overleaf/errors.js";
 import { assertRemoteOperationAllowed } from "../overleaf/policy.js";
 import { projectKey } from "../overleaf/project-resolver.js";
-import { publicationError, recoveryAdvice } from "../overleaf/publication.js";
+import { publicationError, publicationWarnings, recoveryAdvice, warningNotice } from "../overleaf/publication.js";
 import { replacedEntity } from "../overleaf/reconcile.js";
 import type { ChangeSetRecord } from "../overleaf/types.js";
 import { compareSync, projectFor, type Project } from "./project.js";
@@ -31,13 +31,13 @@ function recordedResult({ state }: ToolRuntimeDeps, plan: ChangeSetRecord) {
   }
   const operations = state.listPublicationOps(publication.publicationId);
   const concurrent = status === "verified_with_concurrent_changes";
-  const notice = concurrent ? " Concurrent edits preserved. " + recoveryAdvice
-    : transport === "git" ? " Git changes can affect review metadata." : "";
+  const risks = publicationWarnings(state, changeSetId, transport === "git");
+  const notice = (concurrent ? " Concurrent edits preserved. " + recoveryAdvice : "") + warningNotice(risks);
   return formatSuccessResult(
     `Verified ${operations.length} operations via ${transport}.${notice}`,
     {
       publicationId, changeSetId, transport, status, operations, requiresPull: concurrent,
-      ...(transport === "git" && { warnings: ["REVIEW_METADATA_AT_RISK"] }),
+      ...risks,
     },
   );
 }

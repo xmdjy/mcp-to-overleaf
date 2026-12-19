@@ -2,12 +2,13 @@ import { MAX_ZIP_BYTES } from "../../config.js";
 import { OverleafMcpError } from "../../overleaf/errors.js";
 import { createIgnoreMatcher } from "../../overleaf/policy.js";
 import { projectKey } from "../../overleaf/project-resolver.js";
-import { createSnapshot, scanWorkspace, sha256 } from "../../overleaf/snapshot.js";
+import { createSnapshot, normalizeWebText, readBlob, scanWorkspace, sha256, storeBlob } from "../../overleaf/snapshot.js";
 import type { SourceEntry, SourceSnapshot, StoredCredential } from "../../overleaf/types.js";
 import { validateProjectRelativePath } from "../../utils/path-guard.js";
 import { withStagedZip } from "../local/workspace.js";
 import { verifyAsset } from "./assets.js";
-import { RealtimeConnection } from "./realtime/connection.js";
+import { RealtimeConnection, visibleText } from "./realtime/connection.js";
+import { reviewRanges } from "./realtime/documents.js";
 import { sessionHeaders } from "./session.js";
 import type { WebTransport } from "./transport.js";
 
@@ -16,11 +17,13 @@ export interface SnapshotOptions {
   verifyPaths?: string[];
   verifyIfPresent?: string[];
   local?: SourceSnapshot;
+  reviewOnly?: boolean;
   verifyRoot?: boolean;
   signal?: AbortSignal;
 }
 
 export interface WebSnapshot extends SourceSnapshot {
+  review: Map<string, ReturnType<typeof reviewRanges>>;
   historyVersion?: string;
   rootDoc_id?: string;
   root?: string;
@@ -63,21 +66,33 @@ export async function fetchWebSnapshot(
     if (members.size !== staged.entries.length) inconsistent();
     const verify = new Set(options.verifyPaths?.map(validateProjectRelativePath));
     const uncertain = new Set(options.verifyIfPresent?.map(validateProjectRelativePath));
-    const local = new Map(options.local?.entries.map(entry => [entry.path, entry.sha256]));
+    const local = new Map(options.local?.entries.map(entry => [entry.path, entry.webTextSha256 ?? entry.sha256]));
+    const review: WebSnapshot["review"] = new Map();
     if (options.verifyRoot && root && members.has(root)) verify.add(root);
     const entries: SourceEntry[] = [];
     for (const file of staged.entries) {
       signal.throwIfAborted();
       const entity = members.get(file.path);
       if (!entity) inconsistent();
-      const entry: SourceEntry = { ...file, ...entity };
-      // Pin the live version of every prospective OT target, including non-root files.
-      const modified = local.has(file.path) && local.get(file.path) !== file.sha256;
-      if (entity.kind === "doc" && (verify.delete(file.path) || uncertain.has(file.path) || modified)) {
+      const { webTextSha256, ...source } = file;
+      const entry: SourceEntry = { ...source, ...entity };
+      if (entity.kind === "doc" && webTextSha256) {
+        const canonical = Buffer.from(normalizeWebText((await readBlob(homeDir, file.sha256)).toString()));
+        entry.sha256 = await storeBlob(homeDir, canonical);
+        entry.size = canonical.length;
+      }
+      const modified = !!options.local && local.get(file.path) !== entry.sha256;
+      const pin = entity.kind === "doc" && (verify.delete(file.path) || uncertain.has(file.path) ||
+        (modified && !options.reviewOnly && local.has(file.path)));
+      if (entity.kind === "doc" && (pin || modified)) {
         const doc = await connection.joinDoc(entity.docId);
-        if (sha256(doc.text) !== file.sha256) inconsistent();
-        entry.docVersion = doc.version;
-        entry.otType = doc.otType;
+        // History OT anchors index the raw string. The ZIP contains only visible text.
+        if (sha256(visibleText(doc)) !== entry.sha256) inconsistent();
+        review.set(file.path, reviewRanges(doc.ranges));
+        if (pin) {
+          entry.docVersion = doc.version;
+          entry.otType = doc.otType;
+        }
       } else if (entity.kind === "file" && uncertain.has(file.path)) {
         // An upload may have reached the server before its reply was lost.
         // Reconcile only when the live entity and the exported bytes agree.
@@ -87,7 +102,7 @@ export async function fetchWebSnapshot(
     }
     if (verify.size) throw new OverleafMcpError("INVALID_PATH", "Verification requires a managed document path.");
     return {
-      ...createSnapshot(key, "web", entries), rootDoc_id, root, compiler, historyVersion, uncompressedBytes,
+      ...createSnapshot(key, "web", entries), rootDoc_id, root, compiler, historyVersion, uncompressedBytes, review,
       folderIds: [...folderIds].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0),
     };
   } finally {

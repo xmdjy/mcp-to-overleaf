@@ -4,9 +4,10 @@ import { isBuildStale } from "../latex/artifacts.js";
 import { OverleafMcpError } from "../overleaf/errors.js";
 import type { SourceSnapshot } from "../overleaf/types.js";
 import { projectKey } from "../overleaf/project-resolver.js";
+import { reconcile } from "../overleaf/reconcile.js";
 import { createSnapshot } from "../overleaf/snapshot.js";
 import { analyzeManuscript } from "./manuscript.js";
-import { compareSync, projectFor, scanLocal, webFor, workspaceInfo, type Project } from "./project.js";
+import { buildComparison, compareSync, projectFor, scanLocal, webFor, workspaceInfo, type Project } from "./project.js";
 import {
   buildProgressHandler,
   formatErrorResult,
@@ -65,6 +66,7 @@ async function projectStatus(deps: ToolRuntimeDeps, project: Project, refresh: b
   const base = createSnapshot(info.key, binding.syncBackend, info.base);
   const recovery = deps.state.recoveryOperations(info.key);
   const baseline = { associated: info.associated, baseSnapshotId: base.snapshotId, backend: binding.syncBackend,
+    pullRecovery: project.pullRecovery,
     ...(recovery.length && { recovery, requiresPull: true }) };
   // Normal status compares local files to the reconciled base. Only refresh
   // checks live divergence, without advancing the baseline.
@@ -76,7 +78,7 @@ async function projectStatus(deps: ToolRuntimeDeps, project: Project, refresh: b
       const { changes, remote, local, localDiverged, info: current } = await compareSync(deps, binding, signal, "status");
       const refreshed = { ...current, rootDoc: remote.root, compiler: remote.compiler };
       return {
-        workspace, latestBuild: build(local),
+        workspace, latestBuild: build(buildComparison(local, info, latest?.target)),
         ...await (current.useWorkspace ? analysis(local, refreshed) : analysis(remote)),
         sync: {
           ...baseline, snapshotId: local.snapshotId, localDiverged, remoteSnapshotId: remote.snapshotId,
@@ -96,9 +98,9 @@ async function projectStatus(deps: ToolRuntimeDeps, project: Project, refresh: b
   const local = info.exists || info.associated ? await scanLocal(deps, info) : undefined;
   const sync = {
     ...baseline, snapshotId: local?.snapshotId, remoteError,
-    localDiverged: !!local && local.snapshotId !== base.snapshotId,
+    localDiverged: !!local && reconcile(info.base, local, base).some(c => c.status !== "converged"),
   };
-  return { workspace, latestBuild: build(local), sync, ...(local && info.useWorkspace && await analysis(local, info)) };
+  return { workspace, latestBuild: build(buildComparison(local, info, latest?.target)), sync, ...(local && info.useWorkspace && await analysis(local, info)) };
 }
 
 export function registerStatus(server: McpServer, deps: ToolRuntimeDeps) {

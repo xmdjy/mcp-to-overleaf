@@ -77,6 +77,8 @@ export interface SourceEntry {
   path: string;
   kind: "doc" | "file";
   sha256: string;
+  /** Optional LF projection. The original hash still identifies the exact workspace bytes. */
+  webTextSha256?: string;
   size?: number;
   docId?: string;
   docVersion?: number;
