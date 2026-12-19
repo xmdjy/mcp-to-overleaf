@@ -97,6 +97,7 @@ export function attachOverleaf(server, state, save = () => {}) {
     const origin = new URL("http://" + req.headers.host).origin;
     if (!authenticated(req) || req.headers.origin !== origin ||
         new URL(req.url, origin).searchParams.get("projectId") !== projectId) return ws.close();
+    state.connections++;
     const emit = (name, data) => ws.send("5:::" + JSON.stringify({ name, args: [data] }));
     ws.send("1::");
     emit("joinProjectResponse", { project });
@@ -130,14 +131,18 @@ export function attachOverleaf(server, state, save = () => {}) {
   return sockets;
 }
 
-export async function startOverleaf(t, home, source) {
+export async function startOverleaf(t, home, source, figure) {
   const state = {
-    files: { "main.tex": source }, writes: [], requests: 0, errors: [], version: 17,
+    files: { "main.tex": source }, writes: [], requests: 0, connections: 0, errors: [], version: 17,
     project: {
       _id: projectId, rootDoc_id: docId, compiler: "pdflatex",
       rootFolder: [{ _id: "root", docs: [{ _id: docId, name: "main.tex" }], folders: [], fileRefs: [] }],
     },
   };
+  if (figure) {
+    state.files["plot.pdf"] = figure;
+    state.project.rootFolder[0].fileRefs.push({ _id: "file1", name: "plot.pdf" });
+  }
   const server = createServer();
   try {
     server.listen(0, "127.0.0.1");

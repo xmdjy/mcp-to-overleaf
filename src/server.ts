@@ -7,11 +7,13 @@ import { OverleafMcpError } from "./overleaf/errors.js";
 import { StateStore } from "./overleaf/state-store.js";
 import { registerArtifact } from "./tools/artifact.js";
 import { registerBuild } from "./tools/build.js";
+import { registerConnect } from "./tools/connect.js";
 import { registerPull } from "./tools/pull.js";
 import { registerPublish } from "./tools/publish.js";
 import { registerInspect } from "./tools/inspect.js";
 import { formatErrorResult, type ToolRuntimeDeps } from "./tools/shared.js";
 import { registerStatus } from "./tools/status.js";
+import { readClipboard } from "./utils/clipboard.js";
 import { version } from "./version.js";
 
 export type ServerOverrides = Partial<ToolRuntimeDeps> & { probeTool?: ToolProbe };
@@ -23,7 +25,10 @@ export function createMcpOverleafServer(overrides: ServerOverrides = {}): McpSer
   const capabilities =
     overrides.capabilities ?? new Capabilities(config, credentials, webTransport, overrides.probeTool);
   const state = overrides.state ?? new StateStore(config);
-  const deps = { config, credentials, webTransport, capabilities, state, gitRemote: overrides.gitRemote };
+  const deps = {
+    config, credentials, webTransport, capabilities, state,
+    gitRemote: overrides.gitRemote, readClipboard: overrides.readClipboard ?? readClipboard,
+  };
   const shutdown = new AbortController();
   const active = new Set<Promise<unknown>>();
   let draining: Promise<void> | undefined;
@@ -83,6 +88,7 @@ export function createMcpOverleafServer(overrides: ServerOverrides = {}): McpSer
       void draining.catch(() => server.server.onerror?.(new Error("MCP shutdown failed.")));
     };
     registerStatus(server, deps);
+    registerConnect(server, deps);
     registerInspect(server, deps);
     registerPull(server, deps);
     registerPublish(server, deps);

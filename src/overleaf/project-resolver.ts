@@ -24,6 +24,14 @@ export function projectKey(identity: ProjectIdentity): string {
   return origin + "/project/" + projectId;
 }
 
+/** During authentication a bare ID has no origin until the paste has been parsed. */
+export function parseProjectReference(input: string): { projectId: string; origin?: string } {
+  if (idPattern.test(input)) return { projectId: input.toLowerCase() };
+  const parts = /^(https?:\/\/[^/?#@\\\s]+)\/project\/([a-f0-9]{24})\/?(?:[?#].*)?$/i.exec(input);
+  if (!parts) throw new OverleafMcpError("INVALID_ARGS", "Expected a project ID or /project/<id> URL.");
+  return canonicalIdentity({ origin: parts[1], projectId: parts[2] });
+}
+
 export function resolveProject(
   input: string,
   config: Pick<Config, "baseUrl" | "allowedOrigins">,
@@ -31,18 +39,11 @@ export function resolveProject(
 ): ProjectIdentity & { binding?: ProjectBinding } {
   let matches: ProjectBinding[];
   let explicit: ProjectIdentity | undefined;
-  if (idPattern.test(input)) {
-    matches = bindings.filter(binding => binding.projectId.toLowerCase() === input.toLowerCase());
-    explicit = { origin: config.baseUrl, projectId: input };
-  } else if (input.includes("/")) {
-    const parts = /^(https?:\/\/[^/?#@\\\s]+)\/project\/([a-f0-9]{24})\/?(?:[?#].*)?$/i.exec(input);
-    const url = parts && URL.parse(parts[1]);
-    if (!parts || !url) {
-      throw new OverleafMcpError("INVALID_ARGS", "Expected an Overleaf /project/<id> URL.");
-    }
-    explicit = { origin: url.origin, projectId: parts[2] };
+  if (idPattern.test(input) || input.includes("/")) {
+    const { origin, projectId } = parseProjectReference(input);
+    explicit = { origin: origin ?? config.baseUrl, projectId };
     matches = bindings.filter(
-      binding => binding.origin === url.origin && binding.projectId.toLowerCase() === parts[2].toLowerCase(),
+      binding => (!origin || binding.origin === origin) && binding.projectId.toLowerCase() === projectId,
     );
   } else {
     const alias = validateAlias(input);

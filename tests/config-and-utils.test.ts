@@ -124,7 +124,7 @@ it("logs JSON to stderr at the requested level and sanitizes nested values", () 
     logger.info("ignore");
     logger.error("Authorization: Bearer SECRET", {
       headers: { cookie: "weird=SECRET", Authorization: "SECRET" },
-      nested: [{ gitToken: "SECRET", url: "https://e?signature=SECRET" }],
+      nested: [{ gitToken: "SECRET", credential: "SECRET", url: "https://e?signature=SECRET" }],
       count: 5,
     });
     expect(stderr).toHaveBeenCalledTimes(1);

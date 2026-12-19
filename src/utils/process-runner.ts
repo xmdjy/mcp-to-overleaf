@@ -99,6 +99,10 @@ export function sanitizedEnv(overrides: NodeJS.ProcessEnv = {}): NodeJS.ProcessE
   return env;
 }
 
+export function clipboardEnv({ DISPLAY, WAYLAND_DISPLAY, XDG_RUNTIME_DIR, PATH } = process.env): NodeJS.ProcessEnv {
+  return { DISPLAY, WAYLAND_DISPLAY, XDG_RUNTIME_DIR, PATH };
+}
+
 /** A compiler runs inside an untrusted source tree. Empty and relative PATH
  * entries would search that tree for the engine, BibTeX or helper programs. */
 export function compilerEnv(): NodeJS.ProcessEnv {
@@ -146,7 +150,11 @@ export async function runProcessBytes(
   ) {
     throw new OverleafMcpError("INVALID_ARGS", "Invalid process limits.");
   }
-  const env = sanitizedEnv(options.env);
+  // Linux clipboard tools need the desktop session, but no home, compiler
+  // settings or other inherited environment. Still resolve PATH below.
+  const env = ["wl-paste", "xclip", "xsel"].includes(command)
+    ? clipboardEnv(options.env)
+    : sanitizedEnv(options.env);
   const program = resolveProgram(command, env, cwd);
   const taskkill = windows ? windowsSystemExecutable("taskkill") : undefined;
   // Never inherit Git configuration, repository selectors, tracing, or tokens.

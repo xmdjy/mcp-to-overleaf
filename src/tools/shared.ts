@@ -18,9 +18,10 @@ export interface ToolRuntimeDeps {
     | "getBuild" | "saveBuild" | "latestBuild" | "pruneBuilds"
   >;
   credentials: CredentialStore;
+  readClipboard: () => Promise<string>;
   gitRemote?: string;
   webTransport: WebTransport;
-  capabilities: Pick<Capabilities, "status" | "close"> & Partial<Pick<Capabilities, "localStatus">>;
+  capabilities: Pick<Capabilities, "status" | "close"> & Partial<Pick<Capabilities, "localStatus" | "invalidateAuth">>;
 }
 
 export const readOnlyAnnotations = {

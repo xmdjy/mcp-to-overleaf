@@ -2,16 +2,17 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { startOverleaf } from "./fixtures/overleaf-loopback.mjs";
 
 const bin = fileURLToPath(new URL("../dist/index.js", import.meta.url));
-const secrets = /private-test-value|test-csrf/;
+const secrets = /private-test-value|test-csrf|private-browser-header|private-expired-value/;
 
 test("the built CLI is directly executable", () => {
   assert.ok(readFileSync(bin, "utf8").startsWith("#!/usr/bin/env node\n"));
@@ -31,8 +32,8 @@ function environment(t) {
   };
 }
 
-function start(t, env, args) {
-  const child = spawn(process.execPath, [bin, ...args], { env, stdio: "pipe" });
+function start(t, env, args, entry = bin) {
+  const child = spawn(process.execPath, [entry, ...args], { env, stdio: "pipe" });
   let output = "", errors = "";
   child.stdout.on("data", data => { output += data; });
   child.stderr.on("data", data => { errors += data; });
@@ -51,27 +52,116 @@ function start(t, env, args) {
 }
 
 async function session(env, args, run) {
-  const client = new Client({ name: "stdio-test", version: "1" });
   const transport = new StdioClientTransport({ command: process.execPath, args: [bin, ...args], env, stderr: "pipe" });
-  const protocolErrors = [];
   let stderr = "";
   transport.stderr.on("data", data => { stderr += data; });
+  try {
+    return await runClient(transport, run);
+  } finally {
+    assert.doesNotMatch(stderr, secrets);
+  }
+}
+
+async function runClient(transport, run) {
+  const client = new Client({ name: "stdio-test", version: "1" });
+  const protocolErrors = [];
   client.onerror = error => protocolErrors.push(error);
   try {
     await client.connect(transport);
-    return await run(async (name, params = {}) => {
+    return await run(async (name, params = {}, expectedError) => {
       const response = await client.callTool({ name: "overleaf_" + name, arguments: params });
       assert.doesNotMatch(JSON.stringify(response), secrets);
-      assert.ok(!response.isError, name + ": " + JSON.stringify(response.structuredContent));
+      if (expectedError) {
+        assert.equal(response.isError, true);
+        assert.equal(response.structuredContent?.error.code, expectedError);
+      } else {
+        assert.ok(!response.isError, name + ": " + JSON.stringify(response.structuredContent));
+      }
       assert.ok(response.structuredContent);
       return response.structuredContent;
     });
   } finally {
     await client.close();
-    assert.doesNotMatch(stderr, secrets);
     assert.deepEqual(protocolErrors, [], "Expected only JSON-RPC on stdout");
   }
 }
+
+test("built setup previews and installs the same runnable server entry in a temporary home", async t => {
+  const env = environment(t);
+  const path = join(env.HOME, ".gemini", "config", "mcp_config.json");
+  const setup = async (...args) => {
+    const { child, finish } = start(t, env, ["setup", "--json", ...args]);
+    child.stdin.end();
+    return JSON.parse(await finish());
+  };
+  const preview = await setup("--dry-run");
+  assert.equal(preview.configPath, path);
+  assert.equal(existsSync(path), false);
+  const saved = await setup();
+  assert.deepEqual(saved.entry, preview.entry);
+  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")).mcpServers.overleaf, {
+    command: realpathSync.native(process.execPath), args: [bin],
+  });
+});
+
+test("pure chat connects and binds a fresh Web profile, checks status, pulls and builds", { timeout: 60000 }, async t => {
+  const runtime = environment(t);
+  const manuscript = String.raw`\documentclass{article}
+\usepackage{graphicx}
+\begin{document}
+Figure \includegraphics{plot.pdf}
+\end{document}
+`;
+  const figure = Buffer.from("%PDF-1.4\n% test figure\n%%EOF\n");
+  const web = await startOverleaf(t, runtime.HOME, manuscript, figure);
+  const entry = fileURLToPath(new URL("./fixtures/stdio-chat.mjs", import.meta.url));
+  const { child, finish } = start(t, { ...runtime, ...web.env }, [], entry);
+  // Use the SDK stream transport on the child pipes so finish() can also
+  // inspect every byte of stdout and stderr, including non-tool messages.
+  const transport = new StdioServerTransport(child.stdout, child.stdin);
+  try {
+    await runClient(transport, async call => {
+      assert.equal((await call("status")).auth.web, "unconfigured");
+      const project = web.origin + "/project/" + web.state.project._id;
+      const credential = [
+        "curl '" + project + "'",
+        "  -H 'User-Agent: Fixture Browser/1'",
+        "  -H 'Authorization: Bearer private-browser-header'",
+        "  -b 'overleaf_session2=private-test-value'",
+      ].join(" \\\n");
+      const connected = await call("connect", { credential, project, alias: "paper" });
+      assert.equal(connected.connected, true);
+      assert.equal(connected.mode, "web");
+      assert.equal(connected.origin, web.origin);
+      assert.equal(connected.storageBackend, "file");
+      assert.equal(connected.binding.alias, "paper");
+
+      const status = await call("status", { project: "paper" });
+      assert.equal(status.auth.web, "verified");
+      assert.equal(status.project.projectId, web.state.project._id);
+      assert.equal(status.compile.remote, true);
+      const pull = await call("pull", { project: "paper", action: "materialize" });
+      assert.deepEqual(pull.conflicts, []);
+      assert.equal(readFileSync(join(pull.localRoot, "main.tex"), "utf8"), manuscript);
+      assert.deepEqual(readFileSync(join(pull.localRoot, "plot.pdf")), figure);
+      const build = await call("build", { project: "paper", target: "remote" });
+      assert.equal(build.status, "success");
+      assert.equal(build.sourceVerification, "matched");
+      assert.equal(build.pageCount, 2);
+
+      // A failed renewal must not disclose the paste or displace a good session.
+      await call("connect", { credential: "private-expired-value", project }, "AUTH_EXPIRED");
+      assert.equal((await call("status", { refresh: true })).auth.web, "verified");
+    });
+  } finally {
+    child.stdin.end();
+    await finish();
+  }
+  assert.ok(web.state.connections > 0, "Expected an authenticated WebSocket");
+  assert.equal(web.state.compile.rootResourcePath, "main.tex");
+  assert.deepEqual(web.state.writes, []);
+  assert.deepEqual(web.state.errors, []);
+});
 
 test("free Web account publishes an edit and figure, builds, locates a page and reconnects", { timeout: 60000 }, async t => {
   const manuscript = [

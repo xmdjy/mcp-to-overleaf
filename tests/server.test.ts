@@ -78,14 +78,14 @@ describe("MCP discovery", () => {
     await client.close();
   });
 
-  it("exposes all six tools with publish as the only destructive action", async () => {
+  it("exposes all seven tools with publish as the only destructive action", async () => {
     const { tools } = await client.listTools();
     expect(tools.map(t => t.name).sort()).toEqual([
-      "overleaf_artifact", "overleaf_build", "overleaf_inspect", "overleaf_publish", "overleaf_pull", "overleaf_status",
+      "overleaf_artifact", "overleaf_build", "overleaf_connect", "overleaf_inspect", "overleaf_publish", "overleaf_pull", "overleaf_status",
     ]);
     for (const tool of tools)
       expect(tool.annotations).toMatchObject({
-        readOnlyHint: !["overleaf_pull", "overleaf_build", "overleaf_publish"].includes(tool.name),
+        readOnlyHint: !["overleaf_connect", "overleaf_pull", "overleaf_build", "overleaf_publish"].includes(tool.name),
         destructiveHint: tool.name === "overleaf_publish",
         idempotentHint: !["overleaf_pull", "overleaf_build", "overleaf_publish"].includes(tool.name),
         openWorldHint: tool.name !== "overleaf_artifact",

@@ -1,6 +1,6 @@
 const masked = "[REDACTED]";
 const secretKey =
-  /^(?:(?:set[-_]?)?cookies?|authorization|proxy-authorization|overleaf_session2|overleaf\.sid|sharelatex\.sid|gclb|cf_clearance|.*(?:token|secret|password|signature|csrf)|sig|x-(?:amz|goog)-credential)$/i;
+  /^(?:credential|(?:set[-_]?)?cookies?|authorization|proxy-authorization|overleaf_session2|overleaf\.sid|sharelatex\.sid|gclb|cf_clearance|.*(?:token|secret|password|signature|csrf)|sig|x-(?:amz|goog)-credential)$/i;
 
 export function redact(text: string): string {
   return text

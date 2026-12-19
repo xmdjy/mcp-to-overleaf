@@ -5,7 +5,8 @@ import { version } from "../version.js";
 const help = [
   "mcp-to-overleaf [serve]     Start the MCP server on stdin/stdout (also the default).",
   "mcp-to-overleaf --version",
-  "mcp-to-overleaf auth [--mode web|git] [--stdin] [--cookie-name NAME] [--file-store]",
+  "mcp-to-overleaf setup [--client antigravity|cursor] [--name NAME] [--config-path PATH] [--dry-run] [--json]",
+  "mcp-to-overleaf auth [--mode web|git] [--stdin|--clipboard] [--cookie-name NAME] [--file-store]",
   "mcp-to-overleaf auth status [--mode web|git]",
   "mcp-to-overleaf auth logout [--mode web|git]",
   "mcp-to-overleaf projects [--query TEXT] [--limit N] [--json] [--file-store]",
@@ -17,7 +18,8 @@ const help = [
   "mcp-to-overleaf doctor [--project ALIAS_OR_ID_OR_URL] [--sync-backend web|git] [--json] [--file-store]",
   "",
   "Use --profile NAME and --base-url ORIGIN to select an account.",
-  "Paste browser cURL, Cookie header, session value or Git token at the hidden prompt.",
+  "After setup, restart the client and use overleaf_connect in chat or with fromClipboard: true.",
+  "For terminal auth, paste browser cURL, Cookie header, session value or Git token at the hidden prompt.",
   "Never pass credentials as arguments. File credentials require --file-store or",
   "OVERLEAF_MCP_ALLOW_FILE_CREDENTIALS=true (also required for file access over MCP).",
   "Set OVERLEAF_MCP_ALLOWED_ROOTS before binding an existing local directory.",
@@ -30,6 +32,7 @@ export async function runCli(argv: string[], env: NodeJS.ProcessEnv = process.en
     process.stdout.write((command === "--help" ? help : version) + "\n");
     return;
   }
+  if (command === "setup") return (await import("./setup.js")).runSetup(args, { env });
   const config = loadConfig(env);
   switch (command) {
     case "auth":

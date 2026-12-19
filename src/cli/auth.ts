@@ -3,21 +3,22 @@ import { Writable } from "node:stream";
 import { parseArgs } from "node:util";
 import { normalizeOrigin, validateProfile, type Config } from "../config.js";
 import { NativeWebTransport, type WebTransport } from "../backends/web/transport.js";
-import { verifyWebSession } from "../backends/web/session.js";
-import { createCredentialStore, parseWebAuthInput, type CredentialStore } from "../overleaf/credentials.js";
+import { prepareAuth } from "../overleaf/auth-service.js";
+import { createCredentialStore, type CredentialStore } from "../overleaf/credentials.js";
 import { OverleafMcpError } from "../overleaf/errors.js";
-import type { StoredCredential } from "../overleaf/types.js";
+import { readClipboard } from "../utils/clipboard.js";
 
 interface AuthOptions {
   store?: CredentialStore;
   transport?: WebTransport;
   write?: (line: string) => void;
+  readClipboard?: () => Promise<string>;
   readSecret?: () => Promise<string>;
 }
 
 function usage(): never {
   // parseArgs errors can include unrecognized secret arguments.
-  throw new OverleafMcpError("INVALID_ARGS", "Invalid auth arguments. Paste credentials at the prompt or use --stdin.");
+  throw new OverleafMcpError("INVALID_ARGS", "Invalid auth arguments. Use the hidden prompt, --stdin or --clipboard.");
 }
 
 function parseOptions(args: string[]) {
@@ -33,6 +34,7 @@ function parseOptions(args: string[]) {
         "cookie-name": { type: "string" },
         "file-store": { type: "boolean" },
         stdin: { type: "boolean" },
+        clipboard: { type: "boolean" },
       },
     });
   } catch {
@@ -86,14 +88,30 @@ export async function runAuth(args: string[], config: Config, overrides: AuthOpt
     positionals.length > 1 ||
     (action !== undefined && action !== "status" && action !== "logout") ||
     (mode !== "web" && mode !== "git") ||
-    (action && values.stdin) ||
-    ((action || mode === "git") && values["cookie-name"] !== undefined)
+    (action && (values.stdin || values.clipboard)) ||
+    (values.stdin && values.clipboard) ||
+    (action && values["cookie-name"] !== undefined)
   )
     usage();
-  const profile = validateProfile(values.profile ?? config.defaultProfile);
-  const explicit = values["base-url"] === undefined ? undefined : normalizeOrigin(values["base-url"]);
   const store = overrides.store ?? createCredentialStore(config, values["file-store"]);
   const write = overrides.write ?? (line => process.stdout.write(line + "\n"));
+  if (!action) {
+    const auth = await prepareAuth(config, {
+      mode, profile: values.profile, baseUrl: values["base-url"], cookieName: values["cookie-name"],
+      readSecret: values.clipboard
+        ? overrides.readClipboard ?? readClipboard
+        : overrides.readSecret ?? (() => prompt(mode, values.stdin ?? false)),
+    });
+    const transport = overrides.transport ?? new NativeWebTransport(config.timeoutSec * 1000);
+    const { profile, origin, storageBackend } = await auth.save(store, transport);
+    const file = process.platform === "win32" ? "unencrypted local file (private Windows ACL)" : "unencrypted local file (0600)";
+    const backend = storageBackend === "file" ? file : storageBackend;
+    write("Saved " + mode + " credentials for " + profile + " at " + origin + " in " + backend + ".");
+    return;
+  }
+
+  const profile = validateProfile(values.profile ?? config.defaultProfile);
+  const explicit = values["base-url"] === undefined ? undefined : normalizeOrigin(values["base-url"]);
   if (action === "status") {
     const profiles = (await store.list()).filter(
       p =>
@@ -105,46 +123,14 @@ export async function runAuth(args: string[], config: Config, overrides: AuthOpt
     return;
   }
 
-  let origin = explicit ?? config.baseUrl;
-  if (action === "logout") {
-    const matches = (await store.list()).filter(
-      p => p.mode === mode && p.profile === profile && (!explicit || explicit === p.origin),
-    );
-    if (!matches.length) throw new OverleafMcpError("AUTH_REQUIRED", "No saved credential matches this profile.");
-    if (matches.length > 1) {
-      throw new OverleafMcpError("AMBIGUOUS_PROJECT", "Specify --base-url to select the account to log out.");
-    }
-    origin = matches[0].origin;
-    await store.delete({ origin, mode, profile });
-    write("Removed " + mode + " credentials for " + profile + " at " + origin + ".");
-    return;
+  const matches = (await store.list()).filter(
+    p => p.mode === mode && p.profile === profile && (!explicit || explicit === p.origin),
+  );
+  if (!matches.length) throw new OverleafMcpError("AUTH_REQUIRED", "No saved credential matches this profile.");
+  if (matches.length > 1) {
+    throw new OverleafMcpError("AMBIGUOUS_PROJECT", "Specify --base-url to select the account to log out.");
   }
-
-  const raw = (await (overrides.readSecret?.() ?? prompt(mode, values.stdin ?? false))).trim();
-  const parsed = mode === "web" ? parseWebAuthInput(raw, { cookieName: values["cookie-name"] }) : undefined;
-  if (parsed?.origin) {
-    if (explicit && explicit !== parsed.origin) {
-      throw new OverleafMcpError("POLICY_DENIED", "The pasted URL does not match --base-url.");
-    }
-    origin = parsed.origin;
-  }
-  if (config.allowedOriginsExplicit && !config.allowedOrigins.includes(origin)) {
-    throw new OverleafMcpError("POLICY_DENIED", "This origin is outside OVERLEAF_MCP_ALLOWED_ORIGINS.");
-  }
-  const credential: StoredCredential = { origin, mode, profile };
-  if (parsed) {
-    credential.cookie = parsed.cookie;
-    credential.userAgent = parsed.userAgent;
-    const transport = overrides.transport ?? new NativeWebTransport(config.timeoutSec * 1000);
-    const session = await verifyWebSession(transport, credential);
-    credential.accountEmail = session.email;
-  } else {
-    if (!raw || /[\s\0]/.test(raw)) usage();
-    credential.token = raw;
-  }
-  await store.set(credential, { cookieName: values["cookie-name"] });
-  const saved = (await store.list()).find(p => p.mode === mode && p.profile === profile && p.origin === origin);
-  const file = process.platform === "win32" ? "unencrypted local file (private Windows ACL)" : "unencrypted local file (0600)";
-  const backend = saved?.storageBackend === "file" ? file : saved?.storageBackend;
-  write("Saved " + mode + " credentials for " + profile + " at " + origin + " in " + backend + ".");
+  const origin = matches[0].origin;
+  await store.delete({ origin, mode, profile });
+  write("Removed " + mode + " credentials for " + profile + " at " + origin + ".");
 }

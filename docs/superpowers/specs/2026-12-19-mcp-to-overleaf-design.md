@@ -13,7 +13,7 @@
 
 ### Universal v1 Acceptance Criterion
 
-> A researcher with a **free Overleaf account**, an existing writable project, **Node.js ≥ 22.13.0**, and an MCP-capable coding agent can authenticate once in the terminal, discover and pull their paper, edit `.tex` and generate figures with the agent's native local tools, preview diffs, safely publish updates back to Overleaf, trigger Overleaf remote compilation, inspect structured LaTeX/BibTeX diagnostics, and verify affected PDF pages via SyncTeX — **without installing Git, TeX Live, Docker, Playwright, or native C++ addons**.
+> A researcher with a **free Overleaf account**, an existing writable project, **Node.js ≥ 22.13.0**, and an MCP-capable coding agent can register the server once, authenticate in chat, via the clipboard or in the terminal, discover and pull their paper, edit `.tex` and generate figures with the agent's native local tools, preview diffs, safely publish updates back to Overleaf, trigger Overleaf remote compilation, inspect structured LaTeX/BibTeX diagnostics, and verify affected PDF pages via SyncTeX — **without installing Git, TeX Live, Docker, Playwright, or native C++ addons**.
 
 At the same time, researchers with **institutional Overleaf Commons / paid / Server Pro Git access** and/or **local TeX Live / Docker / Tectonic** get:
 - **Private Overleaf Git mirror** with 3-way reconciliation that never touches a GitHub monorepo's `.git` history or index.
@@ -48,7 +48,19 @@ At the same time, researchers with **institutional Overleaf Commons / paid / Ser
 - **Dev dependencies**: `typescript`, `@types/node`, `@types/ws`, `vitest`.
 - **Single binary**: `"bin": { "mcp-to-overleaf": "dist/index.js" }`.
   - No arguments (or `serve`): dynamic-imports `./stdio.js` to start silent MCP `stdio` server (strictly zero `stdout` writes outside JSON-RPC).
-  - Subcommands (`auth`, `projects`, `doctor`, `--version`, `--help`): dynamic-imports `./cli/index.js` for terminal administration.
+  - Subcommands (`setup`, `auth`, `projects`, `doctor`, `--version`, `--help`) load `./cli/index.js` for terminal administration.
+
+### Client registration
+
+```sh
+mcp-to-overleaf setup [--client antigravity|cursor] [--name NAME] [--config-path PATH] [--dry-run] [--json]
+```
+
+On macOS, Linux and Windows, `setup` uses the current user's home directory. Antigravity (default) uses `.gemini/config/mcp_config.json` and Cursor uses `.cursor/mcp.json`. An explicit `--config-path` overrides the default. The validated server name defaults to `overleaf`.
+
+The entry sets `command` to an absolute Node executable and `args` to the absolute path of the built `dist/index.js`. Resolve the real executable path. For a temporary `fnm_multishells` path, try the stable default alias and warn if no stable path is available.
+
+Validate existing JSON before writing. Reject malformed JSON and non-object values for the document, `mcpServers` or the selected entry. Preserve other keys and sibling servers, create missing parent directories and atomically rename a temporary file into place. `--dry-run` prints the planned entry and destination without writing. `--json` returns machine-readable output. Never print existing settings, which may contain secrets. Reload the MCP client after registering.
 
 ### Target Module Structure
 
@@ -70,12 +82,14 @@ mcp-to-overleaf/
 │   ├── config.ts                     # Strict env validation & byte/lifecycle constants
 │   ├── cli/
 │   │   ├── index.ts                  # Subcommand router
-│   │   ├── auth.ts                   # auth (web/git), auth status, auth logout, cURL/cookie parser
+│   │   ├── setup.ts                  # Antigravity and Cursor client registration
+│   │   ├── auth.ts                   # Hidden prompt, stdin, clipboard, status, logout
 │   │   ├── projects.ts               # projects, projects add, projects remove
 │   │   └── doctor.ts                 # Local/remote environment & auth diagnostics
 │   ├── overleaf/
 │   │   ├── types.ts                  # ProjectIdentity, CapabilityState, Snapshots, Plans, Builds
 │   │   ├── errors.ts                 # OverleafMcpError & structured OverleafErrorCode
+│   │   ├── auth-service.ts           # Shared account validation, origin policy, Web verification and storage
 │   │   ├── credentials.ts            # CredentialStore (macOS security, Linux secret-tool, Windows DPAPI, opt-in 0600 file)
 │   │   ├── project-resolver.ts       # Alias / ID / Overleaf URL resolution + origin allowlist
 │   │   ├── capabilities.ts           # Multidimensional lazy capability probing & caching
@@ -114,6 +128,7 @@ mcp-to-overleaf/
 │   │   └── artifacts.ts              # Artifact retention, staleness check, pdftoppm/mutool rendering + PDF fallback
 │   ├── tools/
 │   │   ├── shared.ts                 # ToolRuntimeDeps, formatting, progress notifications, error rendering
+│   │   ├── connect.ts                # overleaf_connect
 │   │   ├── status.ts                 # overleaf_status
 │   │   ├── inspect.ts                # overleaf_inspect
 │   │   ├── pull.ts                   # overleaf_pull
@@ -122,6 +137,7 @@ mcp-to-overleaf/
 │   │   └── artifact.ts               # overleaf_artifact
 │   └── utils/
 │       ├── logger.ts                 # Structured stderr JSON logger with automatic redaction
+│       ├── clipboard.ts              # Bounded clipboard input for CLI and MCP
 │       ├── redact.ts                 # Redact cookies, tokens, signed URLs, Authorization headers
 │       ├── path-guard.ts             # Realpath containment, non-existent output parent checks, Zip-Slip guard
 │       ├── zip.ts                    # Pure-TS bounded ZIP extractor built on node:zlib
@@ -130,6 +146,7 @@ mcp-to-overleaf/
     ├── fixtures/                     # Realistic LaTeX papers & sanitized Overleaf wire fixtures
     ├── config-and-utils.test.ts
     ├── credentials-and-auth.test.ts
+    ├── connect-and-setup.test.ts
     ├── zip-and-path-guard.test.ts
     ├── state-store-and-reconcile.test.ts
     ├── web-transport-and-session.test.ts
@@ -156,6 +173,7 @@ Unset variables use defaults; explicitly set invalid values throw at startup.
 | `OVERLEAF_MCP_BASE_URL` | string | `https://www.overleaf.com` | Valid `https://` (or `http://localhost` / `127.0.0.1` for local CE/tests) |
 | `OVERLEAF_MCP_ALLOWED_ORIGINS` | string | *(derived from base URL + configured profiles)* | Comma-separated origin allowlist |
 | `OVERLEAF_MCP_ALLOWED_ROOTS` | string | unset | `path.delimiter`-separated existing directories for local binding / external reads |
+| `OVERLEAF_MCP_ALLOW_CHAT_AUTH` | boolean | `true` | Only `true` or `false`. Controls direct `credential` input to `overleaf_connect`. Clipboard and CLI authentication remain available. |
 | `OVERLEAF_MCP_ALLOW_LOCAL_COMPILE` | boolean | `true` | `true` / `false` |
 | `OVERLEAF_MCP_ALLOW_SHELL_ESCAPE` | boolean | `false` | `true` / `false` (disabled by default) |
 | `OVERLEAF_MCP_ALLOW_FILE_CREDENTIALS` | boolean | `false` | `true` / `false` (explicit opt-in for `0600` file fallback) |
@@ -227,7 +245,7 @@ Every `OverleafMcpError` carries `{ code, message, retryable?, nextAction?, sugg
 
 ---
 
-## 4. Authentication & Credential Storage (`src/overleaf/credentials.ts`, `src/cli/auth.ts`)
+## 4. Authentication & Credential Storage
 
 ### Credential Identity
 
@@ -236,14 +254,32 @@ Credentials are keyed by `(origin, mode, profile)`:
 - `origin`: normalized URL origin (e.g. `https://www.overleaf.com`, `https://overleaf.university.edu`)
 - `profile`: user-chosen profile name (default `"default"`)
 
+### Input sources and origin policy
+
+`mcp-to-overleaf auth [--mode web|git]` accepts a hidden interactive prompt, a trusted pipe with `--stdin` or the local clipboard with `--clipboard`. The two flags are mutually exclusive and unavailable for `auth status` or `auth logout`. Never supply credentials as CLI arguments.
+
+`overleaf_connect` accepts either a direct paste in `credential` or an explicit `fromClipboard: true`. Missing or simultaneous sources return `INVALID_ARGS`. With `OVERLEAF_MCP_ALLOW_CHAT_AUTH=false`, direct input returns `POLICY_DENIED` and recommends the clipboard or terminal. Direct pastes can be retained by the chat client or model provider before the request reaches the server. The server must omit secrets, pasted commands and raw clipboard contents from both MCP output channels, errors and logs.
+
+Both entry points use the same auth service. Explicit base URL, project URL and cURL origins must agree. When omitted, infer the origin from a project URL or cURL and fall back to the configured base URL. Enforce an explicit `OVERLEAF_MCP_ALLOWED_ORIGINS` before contacting the host or saving anything. A derived allowlist gains newly configured origins immediately. Validate the profile and store credentials by identity with `CredentialStore.set`. Git mode checks token syntax locally and rejects `cookieName`. A saved token means `configured`, with remote access checked during Git use.
+
+### Clipboard reader
+
+`readClipboard` runs in the system temporary directory by default with a 5,000 ms timeout and 256 KiB output limit per command. The server and CLI support an injected reader for tests. An empty selection returns `INVALID_ARGS`. No usable reader returns `CAPABILITY_UNAVAILABLE`.
+
+| Platform | Reader |
+| :--- | :--- |
+| macOS | `/usr/bin/pbpaste` |
+| Windows | Absolute PowerShell path under `%SystemRoot%\System32\WindowsPowerShell\v1.0`, with `-NoProfile -NonInteractive`, UTF-8 output and `Get-Clipboard -Raw` |
+| Linux | `wl-paste --no-newline` when `WAYLAND_DISPLAY` is set, then `xclip -o -selection clipboard`, then `xsel --clipboard --output`. Resolve outside the untrusted working directory and pass only `DISPLAY`, `WAYLAND_DISPLAY`, `XDG_RUNTIME_DIR` and `PATH`. |
+
 ### Web Session Input Parser (3-in-1)
 
-`mcp-to-overleaf auth --mode web` reads non-echoed interactive TTY input or `--stdin` (NEVER a CLI secret flag!), and automatically parses all three user paste formats:
+The shared `parseWebAuthInput` parser handles three formats without executing the input.
 1. **Browser `Copy as cURL`** (POSIX/Bash/Windows syntax): extracts `-b` / `--cookie` / `-H 'cookie: ...'`, optional `User-Agent`, and infers `--base-url` origin if not explicitly passed.
 2. **Full `Cookie:` header line**: strips `Cookie:` prefix and preserves session cookies (`overleaf_session2`, `overleaf.sid`, `sharelatex.sid`, `GCLB`, `cf_clearance`, etc.) while discarding empty/malformed pairs.
 3. **Bare session value**: wraps as `overleaf_session2=<value>` (or configured `--cookie-name` for self-hosted CE).
 
-Before persisting, the CLI performs live verification (`GET /project`):
+Before persisting, both entry points run `verifyWebSession` against `GET /project`.
 - Detects Cloudflare challenge (`cf-mitigated: challenge` header or challenge HTML markers) → fails with `CHALLENGE_REQUIRED`.
 - Detects login redirect (`/login`) → fails with `AUTH_EXPIRED`.
 - Extracts CSRF token and authenticated user identity (`email` / `userId` when present) and stores the verified credential.
@@ -346,10 +382,11 @@ Before persisting, the CLI performs live verification (`GET /project`):
 
 ---
 
-## 7. MCP Tool Surface (6 Tools)
+## 7. MCP Tool Surface (7 Tools)
 
 | Tool | Annotations (`readOnly`, `destructive`, `idempotent`, `openWorld`) | Key Parameters |
 | :--- | :--- | :--- |
+| `overleaf_connect` | `false`, `false`, `true`, `true` | `mode?`, `credential` or `fromClipboard: true`, `baseUrl?`, `profile?`, `cookieName?`, `project?`, `alias?`, `localRoot?`, `reviewPolicy?`, `compileTarget?` |
 | `overleaf_status` | `true`, `false`, `true`, `true` | `project?`, `refresh?` |
 | `overleaf_inspect` | `true`, `false`, `true`, `true` | `view` (`projects`\|`tree`\|`outline`\|`source`\|`references`\|`checks`\|`comments`\|`diff`), `project?`, `query?`, `path?`, `root?`, `startLine?`, `endLine?`, `direction?`, `status?`, `includeContext?`, `depth?`, `limit?`, `profile?` |
 | `overleaf_pull` | `false`, `false`, `false`, `true` | `project`, `action?` (`preview`\|`apply`\|`materialize`), `targetDir?`, `changeSetId?`, `profile?`, `syncBackend?` |
@@ -358,6 +395,16 @@ Before persisting, the CLI performs live verification (`GET /project`):
 | `overleaf_artifact` | `true`, `false`, `true`, `false` | `buildId`, `kind` (`summary`\|`log`\|`pdf`\|`pages`), `pages?`, `locate?` (`{ file, line, column? }`), `maxPages?`, `dpi?`, `logOffset?`, `logLimit?` |
 
 All tools return both human-readable concise Markdown in `content` and structured JSON in `structuredContent`.
+
+### `overleaf_connect` contract
+
+Use a strict object schema. All supplied strings must be nonempty. The default mode is `web`, with `git` as the other choice. Apply the source and account checks from section 4.
+
+- `project` accepts an Overleaf project URL or a 24-digit hexadecimal project ID. `alias` requires `project`. Together they create a local binding for the selected profile and synchronization mode. Retrying the same binding must preserve the workspace.
+- `localRoot`, `reviewPolicy` and `compileTarget` require both `project` and `alias`. Check `localRoot` against `config.allowedRoots`. Review policy defaults to `warn` and also accepts `protect`. Compile targets are `remote`, `latexmk`, `docker` and `tectonic`.
+- Return only `{ connected: true, mode, origin, profile, accountEmail?, storageBackend, binding?, nextAction }`. Invalidate cached authentication and project probes on connection. The next `overleaf_status` must reflect the verified Web session immediately, including when a previous probe returned `unconfigured`.
+
+For example, after copying the dashboard request, call `overleaf_connect` with `{"fromClipboard":true,"project":"https://www.overleaf.com/project/0123456789abcdef01234567","alias":"paper"}`. Check `overleaf_status` for `paper`, then call `overleaf_pull` with `action: "materialize"` and `overleaf_build` with `target: "remote"` in the same session.
 
 ---
 
@@ -381,4 +428,5 @@ Raw manuscript text and secrets are NEVER stored in SQLite rows.
 - `npm run build` (`tsc`) — exit 0.
 - `npm test` (`vitest run`) — full unit & integration test suite using disposable local Git repos, mocked `WebTransport` HTTP/WS wire fixtures, mocked compiler/renderer stubs, and realistic LaTeX manuscript fixtures (minimal, multi-root, CJK XeLaTeX, BibTeX/Biber, missing refs, cyclic `\input`, overflowing table, duplicate labels, Zip-Slip).
 - `npm run test:stdio` (`node --test tests/stdio.mjs`) — real MCP `stdio` client connecting to `dist/index.js` over a local loopback mock Overleaf HTTP+WS server exercising the full free-account lifecycle (`overleaf_status` → `overleaf_inspect(projects)` → `overleaf_pull(materialize)` → local edit → `overleaf_inspect(diff)` → `overleaf_publish` → `overleaf_build(remote)` → `overleaf_artifact(pages + locate)`), plus CLI `doctor`/`--help`/`--version` smoke tests.
+- A fresh stdio client must also be able to call `overleaf_connect` with a copied cURL, project and alias, then check status, pull and build remotely without any terminal sign-in. Assert that stdout, stderr and tool responses contain no test secrets.
 - GitHub Actions CI matrix across `ubuntu-latest`, `macos-latest`, `windows-latest` on Node `22.13.0` and `24`.

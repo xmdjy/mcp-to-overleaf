@@ -4,14 +4,17 @@
 
 一个轻量、跨平台、通用兼容的 TypeScript MCP Server（`stdio`）与终端管理 CLI，让 **Gemini（Antigravity & `agy` CLI）**、**Claude Code**、**Codex**、**Cursor** 等标准 MCP 客户端直接协作撰写、编译、视觉检查并安全发布 **Overleaf** 论文。
 
+[快速安装与绑定账号](#快速安装与绑定账号) · 运行一次 `setup` 注册服务，之后可以在对话中调用 `overleaf_connect` 登录并绑定项目。
+
 **免费账号开箱即用**：只需一个可写 Overleaf 项目、**Node.js ≥ 22.13.0** 和本机 Web 会话，无需强制安装 Git、TeX Live、Docker 或 PDF 渲染器；同时完整支持 **高校 Commons / 个人付费 / Server Pro Git Bridge（独立私有镜像，不污染 GitHub 混合仓库）**、**自建 Overleaf（CE / Server Pro）** 与 **本地 `latexmk` / Docker / Tectonic** 编译。
 
 ---
 
-## 核心工具（6 个）
+## 核心工具（7 个）
 
 | 工具名 | 核心场景 | 变更边界 | MCP `readOnlyHint` |
 | :--- | :--- | :---: | :---: |
+| `overleaf_connect` | 在对话中粘贴凭证或授权读取剪贴板，验证 Web 会话或保存 Git Token，可同时用 `project` 和 `alias` 绑定项目 | 写入本机凭证与绑定 | `false` |
 | `overleaf_status` | 查看认证状态、本地/远端工具链、根文档候选、引擎推导证据、本地漂移与最新构建新鲜度 | 只读 | `true` |
 | `overleaf_inspect` | 多视图检查：`projects`（远端项目发现）、`tree`、`source`、`outline`（章节与依赖图）、`references`、`checks`、`comments`（只读审阅批注）、`diff`（支持按文件/目录 `path` 作用域预览并签发 `changeSetId`） | 只读 | `true` |
 | `overleaf_pull` | 首次 `materialize` 托管工作区，或按 `preview` / `apply` 拉取合作者更新（三方基线合并 + 崩溃可恢复替换，不覆盖本地冲突修改） | 仅改本地 | `false` |
@@ -46,60 +49,87 @@
 
 ## 快速安装与绑定账号
 
-> **给 AI / Antigravity 自动安装的指引**：
-> 1. 选择下方「方式 A（GitHub 全局安装）」或「方式 B（Clone 本地构建）」完成安装与构建；
-> 2. 探测本机稳定的 `node` 绝对路径（若使用 `fnm`/`nvm`，避免写入临时 multishell 路径）；
-> 3. 将配置写入 `~/.gemini/config/mcp_config.json`（Windows 为 `%USERPROFILE%\.gemini\config\mcp_config.json`）；
-> 4. **账号绑定必须在用户本地终端运行 `mcp-to-overleaf auth` 完成，切勿让用户把 Cookie 或 Token 发进对话窗口**；
-> 5. 在 Antigravity 右上角 **Additional Options (`...`) > MCP Servers** 刷新生效。
+### 1. 安装并注册 MCP 服务
 
-### 方式 A：直接从 GitHub 全局安装
+macOS、Windows 和 Linux 使用相同的命令。全局安装后运行 `setup`，默认注册到 Antigravity。使用 Cursor 时，把第二行换成 `mcp-to-overleaf setup --client cursor`。
 
 ```bash
 npm install -g git+https://github.com/xmdjy/mcp-to-overleaf.git
+mcp-to-overleaf setup
 ```
 
-### 方式 B：本地 Clone 构建（推荐用于二次开发）
+也可以从源码构建。使用 Cursor 时，在最后一行加上 `--client cursor`。后文命令中的 `mcp-to-overleaf` 对应 `node dist/index.js`。
 
 ```bash
 git clone https://github.com/xmdjy/mcp-to-overleaf.git
 cd mcp-to-overleaf
 npm ci --ignore-scripts
 npm run build
-node dist/index.js --version
+node dist/index.js setup
 ```
 
-### 第一步：在终端绑定 Overleaf 账号
+`setup` 会把 Node 和 `dist/index.js` 的绝对路径写入当前用户的配置文件。默认服务名为 `overleaf`，只更新该项的 `command` 和 `args`，保留其他设置和服务。遇到无效 JSON 会停止写入。
 
-#### 1. Web Session 绑定（免费账号 / 高校 SSO / 付费 / 自建通用）
+| 客户端 | 配置路径（相对于用户主目录，Windows 为 `%USERPROFILE%`） |
+| :--- | :--- |
+| Antigravity（默认） | `.gemini/config/mcp_config.json` |
+| Cursor | `.cursor/mcp.json` |
 
-1. 在你平时用的浏览器正常登录 Overleaf；
-2. 打开开发者工具（DevTools）→ **Network** → 刷新 `/project` 项目列表页 → 对 `/project` 请求右键 **Copy as cURL**（也支持直接复制整行 `Cookie:` 头或单个 `overleaf_session2` 值）；
-3. 在终端运行并在无回显提示符下粘贴（也可通过受信任管道 `... | mcp-to-overleaf auth --mode web --stdin` 导入）：
+用 `--dry-run --json` 预览路径和配置项，或用 `--config-path PATH` 指定其他文件。若已有同名服务，可加 `--name overleaf-local`。若看到 `fnm` 临时路径警告，请将 `command` 改为稳定的 Node 路径。刷新 MCP 服务列表或重启客户端，确认能看到包括 `overleaf_connect` 在内的 7 个工具。
+
+### 2. 在对话中连接账号并绑定项目
+
+在浏览器中登录 Overleaf，打开开发者工具 → **Network**，刷新项目列表页，右键已登录的 `/project` 请求，选择 **Copy as cURL**。也可复制整行 `Cookie:` 请求头或只复制 `overleaf_session2` 的值。服务只解析 cURL 文本，不执行命令。
+
+**请先选择凭证的传递方式。** 直接粘贴的内容可能保留在聊天记录、模型请求或客户端日志中，只在你信任的对话中使用。服务端不会在结果、报错或日志中回显凭证。可在服务端设置 `OVERLEAF_MCP_ALLOW_CHAT_AUTH=false` 禁用 `credential` 参数。这个开关无法撤回已发到对话中的内容。
+
+- **直接粘贴**　将示例网址换成你的项目网址，把下面这句话和复制的内容一起发给助手。
+
+  > 请调用 `overleaf_connect`，把下面的文本作为 `credential`，将项目 `https://www.overleaf.com/project/0123456789abcdef01234567` 绑定为 `paper`。请勿复述凭证。连接后检查状态、拉取到本地，并在 Overleaf 上编译。
+
+- **从剪贴板读取**　如果希望凭证留在聊天窗口之外，先输入请求，让助手按以下参数调用 `overleaf_connect`，再复制凭证并发送请求。请确认 MCP 服务所在机器的剪贴板里只有本次要用的内容，且目标地址是你的 Overleaf 实例。不要同时传 `credential`。
+
+  ```json
+  {"fromClipboard":true,"project":"https://www.overleaf.com/project/0123456789abcdef01234567","alias":"paper"}
+  ```
+
+  macOS 使用 `pbpaste`，Windows 使用 PowerShell，Linux 在 Wayland 下优先使用 `wl-paste`，再依次尝试 `xclip`、`xsel`。无桌面会话时可使用下方终端方式。
+
+默认使用 Web 模式，先验证会话再保存。自建实例可从项目 URL 或 cURL 推断站点地址，也可显式传 `baseUrl`。如 CE 使用自定义 Cookie 名，可用 `cookieName` 指定。所提供的站点地址必须一致。
+
+用 `profile` 区分同一站点上的不同账号。`project` 可填项目 URL 或 24 位十六进制 ID。提供 `project` 和 `alias` 即可保存本地绑定。只想先登录再查找项目时，可以同时省略这两项。
+
+**Git Bridge** 用户可在 Overleaf 的 Git Integration 设置中生成 Token，传入 `{"mode":"git","credential":"<Git Token>"}`，或用 `{"mode":"git","fromClipboard":true}`。加入 `project` 和 `alias` 可绑定 Git 同步项目。保存后 Git 状态为 `configured`，项目发现、远端编译与批注仍需 Web 会话。
+
+### 3. 检查结果
+
+上面的 Web 示例完成后，助手可以在同一会话里直接执行以下操作。
+
+| 工具 | 参数 | 预期结果 |
+| :--- | :--- | :--- |
+| `overleaf_status` | `{"project":"paper"}` | `auth.web` 为 `verified` |
+| `overleaf_pull` | `{"project":"paper","action":"materialize"}` | `localRoot` 指向本地工作区 |
+| `overleaf_build` | `{"project":"paper","target":"remote"}` | 构建 ID 与诊断信息 |
+
+### 终端登录与凭证存储
+
+如需让凭证完全留在 MCP 请求之外，在终端任选一条登录命令。不要把凭证写在命令行参数或客户端配置文件中。
 
 ```bash
-# 官方 Overleaf（默认 https://www.overleaf.com）
-mcp-to-overleaf auth --mode web
-
-# 学校或实验室自建实例（如 CE 使用自定义 Cookie 名时可加 --cookie-name）
-mcp-to-overleaf auth --mode web --base-url https://overleaf.example.edu
-
-# 检查认证与工具链状态、列出远端项目
-mcp-to-overleaf doctor
-mcp-to-overleaf projects
+mcp-to-overleaf auth --mode web              # 在无回显提示符下粘贴
+mcp-to-overleaf auth --mode web --clipboard  # 从本机剪贴板读取
+mcp-to-overleaf auth --mode git --clipboard  # 从本机剪贴板读取 Git Token
 ```
 
-> 凭证默认存入系统原生安全存储（macOS Login Keychain / Linux Secret Service / Windows DPAPI，零原生 C++ 插件编译）。若在无桌面密钥环的 SSH/容器环境，可显式加 `--file-store` 存入未加密私有文件（POSIX `0600`，Windows 需通过仅当前用户 ACL 校验），并在 MCP 服务端环境变量设置 `OVERLEAF_MCP_ALLOW_FILE_CREDENTIALS=true`。使用 `auth status` 查看已保存 profile，`auth logout --mode web` 移除会话。
+受信任的管道可使用 `auth --mode web --stdin`。`--clipboard` 仅用于登录，不能与 `--stdin`、`status` 或 `logout` 同用。自建实例可加 `--base-url https://overleaf.example.edu` 和 `--cookie-name NAME`。用 `doctor` 检查环境，`projects` 列出远端项目。
 
-#### 2. Git Bridge 绑定（可选，适用于付费 / 高校 Commons / Server Pro）
+> CLI 与 MCP 默认将凭证存入系统原生安全存储（macOS Login Keychain / Linux Secret Service / Windows DPAPI）。若在无桌面密钥环的 SSH/容器环境，可显式加 `--file-store` 存入**未加密**私有文件（POSIX `0600`，Windows 需通过仅当前用户 ACL 校验），并在 MCP 服务端环境变量设置 `OVERLEAF_MCP_ALLOW_FILE_CREDENTIALS=true`。使用 `auth status` 查看已保存 profile，`auth logout --mode web` 移除会话。
 
-在 Overleaf 网页端 `Account Settings → Git Integration` 生成 Git Auth Token，然后在终端运行：
+### 更多绑定选项
 
-```bash
-mcp-to-overleaf auth --mode git
-```
+用 `overleaf_connect` 同时指定 `project` 和 `alias` 时，还可设置 `localRoot`（工作区须在 `OVERLEAF_MCP_ALLOWED_ROOTS` 内）、`reviewPolicy`（默认 `warn`，可改为 `protect`）和 `compileTarget`（`remote`、`latexmk`、`docker` 或 `tectonic`）。
 
-需要预先绑定本地目录（如 GitHub 仓库的 `paper/` 子目录）或多根文档时：
+也可在终端用 `projects add` 预先绑定本地目录或多根文档。例如对 Git 项目使用以下命令。
 
 ```bash
 # 绑定现有本地目录前请先设置 OVERLEAF_MCP_ALLOWED_ROOTS
@@ -118,7 +148,7 @@ mcp-to-overleaf projects --bindings --json
 
 ---
 
-## 接入 MCP 客户端
+## 手动配置 MCP 客户端
 
 ### Antigravity / `agy` CLI & Cursor
 
@@ -201,6 +231,7 @@ codex mcp add overleaf -- node /absolute/path/to/mcp-to-overleaf/dist/index.js
 | `OVERLEAF_MCP_ALLOWED_ORIGINS` | 默认含 `BASE_URL` 与已配置 profile | 逗号分隔的允许访问 origin 白名单 |
 | `OVERLEAF_MCP_ALLOWED_ROOTS` | 未设置 | 绑定已有本地目录的允许根目录白名单（macOS/Linux 用 `:`，Windows 用 `;`） |
 | `OVERLEAF_MCP_DEFAULT_PROFILE` | `default` | 未绑定项目默认使用的账号 profile |
+| `OVERLEAF_MCP_ALLOW_CHAT_AUTH` | `true` | 允许向 `overleaf_connect` 直接传入 `credential`。设为 `false` 后仍可使用剪贴板或终端登录 |
 | `OVERLEAF_MCP_ALLOW_FILE_CREDENTIALS` | `false` | 设为 `true` 才允许读取/写入未加密私有凭证文件 |
 | `OVERLEAF_MCP_ALLOW_LOCAL_COMPILE` | `true` | 是否允许本地 `latexmk` / Docker / Tectonic 编译 |
 | `OVERLEAF_MCP_TRUSTED_PROJECTS` | 未设置 | 逗号分隔的完整项目 URL 白名单，允许在 `auto` 模式下自动使用本机原生编译器 |

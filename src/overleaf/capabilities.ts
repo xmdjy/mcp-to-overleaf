@@ -47,6 +47,10 @@ type LocalProbe = { local: CapabilityState["local"]; dockerImage: boolean };
 class ProbeCache<T> {
   private entries = new Map<string, { value: Promise<T>; expires?: number }>();
 
+  clear() {
+    this.entries.clear();
+  }
+
   get(key: string, refresh: boolean, probe: () => Promise<T>) {
     const current = this.entries.get(key);
     if (current && (!current.expires || (!refresh && current.expires > Date.now()))) return current.value;
@@ -56,7 +60,9 @@ class ProbeCache<T> {
       () => {
         entry.expires = Date.now() + 60_000;
       },
-      () => this.entries.delete(key),
+      () => {
+        if (this.entries.get(key) === entry) this.entries.delete(key);
+      },
     );
     if (this.entries.size > 100) this.entries.delete(this.entries.keys().next().value!);
     return entry.value;
@@ -77,6 +83,10 @@ export class Capabilities {
 
   close() {
     this.controller.abort();
+  }
+
+  invalidateAuth() {
+    this.webCache.clear();
   }
 
   private async localTools(): Promise<LocalProbe> {

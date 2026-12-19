@@ -2,26 +2,78 @@
 
 Edit a paper locally with an MCP agent, review the diff, publish to an existing Overleaf project and check the affected PDF pages. A free account needs a writable project, Node.js **22.13.0 or newer**, and a Web session. Git, a TeX installation, Docker and a PDF renderer are optional.
 
-## Start from a checkout
+## Connect on macOS, Windows or Linux
 
-Run these commands in the repository. The build produces one executable for the terminal CLI and the stdio server.
+### 1. Register the server once
+
+From a checkout, run the following for Antigravity. For Cursor, change the last command to `node dist/index.js setup --client cursor`.
 
 ```sh
 npm ci --ignore-scripts
 npm run build
-node dist/index.js --version
-node dist/index.js auth --mode web
-node dist/index.js doctor
-node dist/index.js projects
+node dist/index.js setup
 ```
 
-Sign in to Overleaf in a browser. Open Developer Tools → Network, reload the projects dashboard, and choose **Copy as cURL** on the authenticated request to `/project`. Paste into the CLI's hidden prompt. The CLI reads the paste as data, verifies the session and stores it for that origin and profile. A full `Cookie:` header or bare session value also works. For a self-hosted instance, supply `--base-url https://overleaf.example.edu` and, for a bare value, the appropriate `--cookie-name`.
+If you installed globally, run `mcp-to-overleaf setup` or `mcp-to-overleaf setup --client cursor`. The command registers the absolute Node and built server paths in the current user's config.
 
-Keep the paste out of chat, shell commands, logs and MCP settings. For a trusted secret provider that writes to a pipe, use `auth --mode web --stdin`. Native storage uses macOS Keychain, Linux Secret Service or Windows DPAPI. On a headless system, `--file-store` opts into an **unencrypted** private file. To read it from MCP, set `OVERLEAF_MCP_ALLOW_FILE_CREDENTIALS=true` in the server environment. Use `auth status` to list profiles and `auth logout --mode web` to remove the saved session.
+| Client | Config relative to your home directory |
+| --- | --- |
+| Antigravity (default) | `.gemini/config/mcp_config.json` |
+| Cursor | `.cursor/mcp.json` |
 
-On Windows, plaintext storage requires a verified current-user-only ACL. Use DPAPI if the ACL check fails. On macOS, the CLI shortens oversized Keychain commands before saving by keeping only session, routing, clearance and CSRF cookies, including any custom `--cookie-name`. If the command still exceeds 3,800 bytes, the previous entry stays intact. Paste a shorter session cookie or token.
+Use `--dry-run --json` to preview the path and entry without writing, `--config-path PATH` to choose another file, or `--name overleaf-local` if another server already uses `overleaf`. Setup updates only `command` and `args`, keeps other servers and settings intact and refuses malformed JSON. If setup warns about a temporary `fnm` path, set a stable Node path before restarting the client. Refresh the client's MCP servers and check for seven tools, including `overleaf_connect`.
 
-## Connect an agent
+### 2. Connect and name your project in chat
+
+Sign in to Overleaf in a browser. In Developer Tools → Network, reload the projects dashboard and choose **Copy as cURL** on the authenticated `/project` request. A full `Cookie:` header or just the value of `overleaf_session2` also works. The server parses cURL as data and never executes it.
+
+**Choose who sees the credential.** A direct paste can appear in chat history, model requests and client logs. Only paste in a chat you trust. The server omits credentials from results, errors and logs. Set `OVERLEAF_MCP_ALLOW_CHAT_AUTH=false` in the server environment to reject the `credential` argument. This cannot remove a secret already sent to chat.
+
+- **Direct paste** — Replace the example URL with your project's URL. Send this request in chat and append your copied text.
+
+  > Call `overleaf_connect` with the following text as `credential`, project `https://www.overleaf.com/project/0123456789abcdef01234567` and alias `paper`. Do not repeat the credential. Check status, pull the project locally and build it remotely.
+
+- **Clipboard** — To keep the secret out of chat, type the request first, copy the credential last, then send. The server reads the clipboard on the machine running MCP. Check that the clipboard contains only the intended data and the destination is your Overleaf host. Ask the agent to call `overleaf_connect` with these arguments, omitting `credential`.
+
+  ```json
+  {"fromClipboard":true,"project":"https://www.overleaf.com/project/0123456789abcdef01234567","alias":"paper"}
+  ```
+
+  macOS uses `pbpaste`, Windows uses PowerShell, and Linux tries `wl-paste` on Wayland, then `xclip` and `xsel`. If the server has no desktop session, use the terminal option below.
+
+Web mode is the default. The server verifies your session before saving it. A project URL or cURL can identify a self-hosted origin. For a bare value on a custom instance, you can specify `baseUrl` and `cookieName`. All supplied origins must agree.
+
+Use `profile` to distinguish accounts on the same host. The `project` field takes a project URL or a 24-digit hexadecimal ID. Supplying both `project` and `alias` saves a local binding. Omit both if you just want to sign in and discover projects.
+
+For **Git Bridge**, use `{"mode":"git","credential":"<Git token>"}` or `{"mode":"git","fromClipboard":true}`. Include `project` and `alias` to bind a Git project. Git status shows `configured` after saving the token. Discovery, comments and remote builds still require a Web session.
+
+### 3. Check the result
+
+For the Web example above, the agent can immediately call the following tools in the same session.
+
+| Tool | Arguments | Expected result |
+| --- | --- | --- |
+| `overleaf_status` | `{"project":"paper"}` | `auth.web` is `verified` |
+| `overleaf_pull` | `{"project":"paper","action":"materialize"}` | Local workspace in `localRoot` |
+| `overleaf_build` | `{"project":"paper","target":"remote"}` | Build ID and diagnostics |
+
+### Terminal authentication and storage
+
+To keep credentials out of the MCP request, choose one terminal command. Never put a secret in a shell argument or MCP settings.
+
+```sh
+node dist/index.js auth --mode web              # Hidden prompt
+node dist/index.js auth --mode web --clipboard  # Read the local clipboard
+node dist/index.js auth --mode git --clipboard  # Read a Git token
+```
+
+For a trusted secret provider that writes to a pipe, use `auth --mode web --stdin`. Use `--clipboard` only for sign-in, separately from `--stdin`. For a self-hosted instance, use `--base-url https://overleaf.example.edu` and, for a bare session with a custom name, `--cookie-name NAME`. Use `auth status` to list profiles and `auth logout --mode web` to remove a session. `doctor` checks capabilities and `projects` lists Web projects.
+
+Both the CLI and MCP server use macOS Keychain, Linux Secret Service or Windows DPAPI by default. On a headless system, `--file-store` opts into an **unencrypted** private file. To read it from MCP, set `OVERLEAF_MCP_ALLOW_FILE_CREDENTIALS=true` in the server environment.
+
+On Windows, plaintext storage requires a verified current-user-only ACL. Use DPAPI if the ACL check fails. On macOS, oversized Keychain commands are shortened by keeping only session, routing, clearance and CSRF cookies, including any custom `cookieName`. If the command still exceeds 3,800 bytes, the previous entry stays intact. Paste a shorter session cookie or token.
+
+## Manual client registration
 
 Use an absolute path to the built file. Replace `node` with the absolute Node executable if your editor has a different PATH. Launching without arguments or with `serve` reserves stdout for JSON-RPC.
 
@@ -45,12 +97,13 @@ claude mcp add --transport stdio overleaf -- node /absolute/path/to/mcp-to-overl
 codex mcp add overleaf -- node /absolute/path/to/mcp-to-overleaf/dist/index.js
 ```
 
-Restart the client and check the six tools. Use the same account, private home and origin settings as the terminal CLI.
+Restart the client and check the seven tools. Use the same account, private home and origin settings as the terminal CLI.
 
 ## Work on a paper
 
 | Tool | What to request | What to check |
 | --- | --- | --- |
+| `overleaf_connect` | `credential` or `fromClipboard: true`, optional `mode`, `profile`, `project`, `alias` | Account, origin, storage backend, optional local binding and next action |
 | `overleaf_status` | Optional `project`, `root` and `refresh` | Authentication, tools, root candidates, engine evidence, divergence, latest build |
 | `overleaf_inspect` | `view` and, except for discovery, `project` | `projects`, `tree`, `source`, `outline`, `references`, `checks`, `comments` or `diff` |
 | `overleaf_pull` | `project`, `action`, optional `targetDir` and `syncBackend` | Local directory, applied paths and conflicts |
@@ -75,7 +128,9 @@ A changed snapshot requires a fresh preview. A repeated successful publish retur
 
 ## Project settings and compilation
 
-To create a binding **before** the first pull, replace the example ID with your own. Add `--local-root DIR` for an existing directory inside an allowed root.
+When binding with `overleaf_connect`, you can include `localRoot` for a workspace under `OVERLEAF_MCP_ALLOWED_ROOTS`, `reviewPolicy` (`warn` by default or `protect`) and `compileTarget` (`remote`, `latexmk`, `docker` or `tectonic`). These options require both `project` and `alias`.
+
+To create a binding from the CLI instead, replace the example ID with your own. Add `--local-root DIR` for an existing directory inside an allowed root.
 
 ```sh
 node dist/index.js projects add paper 0123456789abcdef01234567 --default-root main.tex --root supplementary.tex --compile-target remote
@@ -111,6 +166,7 @@ All names below have the prefix `OVERLEAF_MCP_`. Set them for both the CLI and t
 | `ALLOWED_ORIGINS` | Base URL and configured profiles | Comma-separated origins |
 | `ALLOWED_ROOTS` | None | Existing external directories separated by the platform path delimiter |
 | `DEFAULT_PROFILE` | `default` | Account profile for unbound projects |
+| `ALLOW_CHAT_AUTH` | `true` | Accept direct `credential` input in `overleaf_connect`. Set to `false` to allow only clipboard or terminal sign-in. |
 | `ALLOW_FILE_CREDENTIALS` | `false` | Permit the private file credential store |
 | `ALLOW_LOCAL_COMPILE` | `true` | Permit native, Docker and Tectonic builds |
 | `TRUSTED_PROJECTS` | None | Comma-separated full project URLs such as `https://www.overleaf.com/project/0123456789abcdef01234567` eligible for automatic native compilation |

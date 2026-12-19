@@ -82,6 +82,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
     allowLocalCompile: bool("ALLOW_LOCAL_COMPILE", true),
     allowShellEscape: bool("ALLOW_SHELL_ESCAPE", false),
     allowFileCredentials: bool("ALLOW_FILE_CREDENTIALS", false),
+    allowChatAuth: bool("ALLOW_CHAT_AUTH", true),
     dockerImage: value("DOCKER_IMAGE", "texlive/texlive:latest"),
     defaultProfile: validateProfile(value("DEFAULT_PROFILE", "default")),
     timeoutSec: integer("TIMEOUT_SEC", 180, 10, 1800),
