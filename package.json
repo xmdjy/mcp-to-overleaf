@@ -9,6 +9,8 @@
   },
   "files": [
     "dist",
+    "assets/icon.svg",
+    "docs/guide*.md",
     "README.md",
     "README.en.md"
   ],

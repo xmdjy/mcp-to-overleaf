@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="512" height="512" role="img" aria-labelledby="title">
+  <title id="title">MCP to Overleaf</title>
+  <rect width="128" height="128" rx="30" fill="#073E43"/>
+  <g fill="none" stroke="#F6FFFA" stroke-width="8" stroke-linecap="round" stroke-linejoin="round">
+    <path id="brace" d="M43 24C20 24 43 64 17 64C43 64 20 104 43 104"/>
+    <use href="#brace" transform="translate(128 0) scale(-1 1)"/>
+  </g>
+  <path fill="#94F2AB" d="M46 85C34 54 61 49 84 33C89 70 78 91 52 88L46 85Z"/>
+  <path fill="#39C996" d="M84 33C89 70 78 91 52 88Q71 63 84 33Z"/>
+  <path fill="#073E43" d="M41 94Q53 70 75 54Q57 76 50 99Z"/>
+</svg>
