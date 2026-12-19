@@ -1,0 +1,570 @@
+import { randomUUID } from "node:crypto";
+import { chmodSync, lstatSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { DatabaseSync, type SQLInputValue, type SQLOutputValue } from "node:sqlite";
+import { isDeepStrictEqual } from "node:util";
+import { MAX_RETAINED_BUILDS, type Config } from "../config.js";
+import { validateProjectRelativePath } from "../utils/path-guard.js";
+import { redact } from "../utils/redact.js";
+import { OverleafMcpError, type OverleafErrorCode } from "./errors.js";
+import { validateProfile } from "./identity.js";
+import { parseReviewPolicy } from "./policy.js";
+import { ensurePrivateHome } from "./profiles.js";
+import { canonicalIdentity, projectKey, validateAlias } from "./project-resolver.js";
+import type {
+  BuildRecord,
+  ChangeSetRecord,
+  ProjectBinding,
+  ProjectIdentity,
+  PublicationOpRecord,
+  PublicationRecord,
+  PublicationStatus,
+  SyncBaseline,
+} from "./types.js";
+
+const schema = `
+  PRAGMA busy_timeout=1500;
+  PRAGMA secure_delete=ON;
+  PRAGMA foreign_keys=ON;
+  CREATE TABLE IF NOT EXISTS project_bindings (
+    alias TEXT PRIMARY KEY, origin TEXT NOT NULL, projectId TEXT NOT NULL, localRoot TEXT,
+    workspaceId TEXT NOT NULL, syncBackend TEXT NOT NULL CHECK(syncBackend IN ('web','local','git')),
+    reviewPolicy TEXT NOT NULL, defaultRoot TEXT, roots TEXT NOT NULL, profile TEXT NOT NULL,
+    include TEXT NOT NULL, exclude TEXT NOT NULL
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS sync_baselines (
+    projectKey TEXT NOT NULL, path TEXT NOT NULL, kind TEXT NOT NULL, sha256 TEXT NOT NULL,
+    baseBlobId TEXT NOT NULL, docId TEXT, docVersion INTEGER, otType TEXT,
+    fileId TEXT, gitCommit TEXT, updatedAt INTEGER NOT NULL, PRIMARY KEY(projectKey, path)
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS project_locks (
+    origin TEXT NOT NULL, projectId TEXT NOT NULL, pid INTEGER NOT NULL,
+    owner TEXT NOT NULL UNIQUE, acquiredAt INTEGER NOT NULL, PRIMARY KEY(origin, projectId)
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS change_sets (
+    changeSetId TEXT PRIMARY KEY, projectKey TEXT NOT NULL, direction TEXT NOT NULL,
+    transport TEXT NOT NULL, planJson TEXT NOT NULL, expiresAt INTEGER NOT NULL,
+    consumedAt INTEGER, publicationId TEXT
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS publications (
+    publicationId TEXT PRIMARY KEY, projectKey TEXT NOT NULL,
+    changeSetId TEXT NOT NULL UNIQUE REFERENCES change_sets(changeSetId),
+    status TEXT NOT NULL, createdAt INTEGER NOT NULL, updatedAt INTEGER NOT NULL
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS publication_ops (
+    publicationId TEXT NOT NULL REFERENCES publications(publicationId),
+    opIndex INTEGER NOT NULL, path TEXT NOT NULL, kind TEXT NOT NULL, status TEXT NOT NULL,
+    errorCode TEXT, updatedAt INTEGER NOT NULL, PRIMARY KEY(publicationId, opIndex)
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS builds (
+    buildId TEXT PRIMARY KEY, projectKey TEXT NOT NULL, snapshotId TEXT NOT NULL,
+    buildIdentityHash TEXT NOT NULL, root TEXT NOT NULL, target TEXT NOT NULL,
+    engine TEXT NOT NULL, status TEXT NOT NULL, summaryJson TEXT NOT NULL,
+    remoteContextJson TEXT, buildDir TEXT NOT NULL, expiresAt INTEGER NOT NULL
+  ) STRICT;
+`;
+
+type StateConfig = Pick<Config, "homeDir" | "changeSetTtlMs" | "buildTtlMs">;
+type Row = Record<string, SQLOutputValue>;
+type BindingRow = Omit<ProjectBinding, "roots" | "include" | "exclude"> &
+  Record<"roots" | "include" | "exclude", string>;
+
+function decodeBinding(row: BindingRow): ProjectBinding {
+  return { ...row, roots: JSON.parse(row.roots), include: JSON.parse(row.include), exclude: JSON.parse(row.exclude) };
+}
+
+function decode<T>(row: Row): T {
+  return Object.fromEntries(Object.entries(row).filter(([, value]) => value !== null)) as T;
+}
+
+// Plans reference blobs by hash. Contexts describe output paths, never signed
+// download URLs. Keep the JSON boundary narrow even for callers outside TS.
+const metadataFields = new Set([
+  "files",
+  "entries",
+  "changes",
+  "operations",
+  "conflicts",
+  "path",
+  "kind",
+  "type",
+  "action",
+  "status",
+  "direction",
+  "transport",
+  "sha256",
+  "baseBlobId",
+  "docId",
+  "docVersion",
+  "otType",
+  "fileId",
+  "gitCommit",
+  "baseHash",
+  "localHash",
+  "remoteHash",
+  "size",
+  "snapshotId",
+  "projectId",
+  "editorId",
+  "remoteBuildId",
+  "clsiServerId",
+  "outputManifest",
+  "root",
+  "engine",
+  "target",
+  "pageCount",
+  "pageLimit",
+  "errors",
+  "warnings",
+  "diagnostics",
+  "code",
+  "severity",
+  "line",
+  "column",
+  "durationMs",
+  "exitCode",
+  "success",
+]);
+
+function metadataJson(value: string): string {
+  try {
+    const parsed = JSON.parse(value, (key, entry) => {
+      if (key && !/^\d+$/.test(key) && !metadataFields.has(key)) throw new Error();
+      if (typeof entry === "string" && (/\r|\n|:\/\//.test(entry) || entry !== redact(entry))) throw new Error();
+      return entry;
+    });
+    if (parsed && typeof parsed === "object") return JSON.stringify(parsed);
+  } catch {
+    /* Never propagate a parser error containing the original input. */
+  }
+  throw new OverleafMcpError("INVALID_ARGS", "Expected structured metadata without document text or credentials.");
+}
+
+function isDead(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    // Permission errors do not establish that another writer has exited.
+    return (error as NodeJS.ErrnoException).code === "ESRCH";
+  }
+}
+
+function busy() {
+  return new OverleafMcpError("PROJECT_BUSY", "Another writer holds the lock.", { retryable: true });
+}
+
+function stateError(error: unknown): OverleafMcpError {
+  if (error instanceof OverleafMcpError) return error;
+  const code = (error as { errcode?: number }).errcode;
+  if (code === 5 || code === 6) return busy(); // SQLITE_BUSY, SQLITE_LOCKED
+  if (code && (code & 255) === 19) return new OverleafMcpError("INVALID_ARGS", "Invalid or duplicate state record.");
+  return new OverleafMcpError("CAPABILITY_UNAVAILABLE", "Cannot access the private state database.");
+}
+
+function openDatabase(homeDir: string): DatabaseSync {
+  ensurePrivateHome(homeDir);
+  const path = join(homeDir, "state.sqlite");
+  // Pre-create privately. Two starting processes may race to create this file.
+  try {
+    writeFileSync(path, "", { flag: "wx", mode: 0o600 });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+  }
+  const stat = lstatSync(path);
+  if (!stat.isFile() || stat.nlink !== 1 || (process.getuid && stat.uid !== process.getuid())) {
+    throw new OverleafMcpError("POLICY_DENIED", "Expected a private regular file for state.sqlite.");
+  }
+  if (process.platform !== "win32" && (stat.mode & 0o777) !== 0o600) chmodSync(path, 0o600);
+  const db = new DatabaseSync(path);
+  try {
+    db.exec(schema);
+    return db;
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+}
+
+function publicationStatus(states: PublicationStatus[]): PublicationStatus {
+  if (states.includes("in_flight") || states.includes("pending")) return "in_flight";
+  if (states.every(s => s === "verified")) return "verified";
+  if (states.every(s => s === "verified" || s === "verified_with_concurrent_changes")) {
+    return "verified_with_concurrent_changes";
+  }
+  if (states.includes("verified") || states.includes("verified_with_concurrent_changes")) return "partial";
+  if (states.includes("unknown")) return "unknown";
+  return states.includes("failed") ? "failed" : "skipped";
+}
+
+export class StateStore {
+  private readonly db: DatabaseSync;
+  private readonly owners = new Set<string>();
+  private closed = false;
+
+  constructor(private readonly config: StateConfig) {
+    try {
+      this.db = openDatabase(config.homeDir);
+    } catch (error) {
+      throw stateError(error);
+    }
+  }
+
+  close(): void {
+    if (this.closed) return;
+    try {
+      for (const owner of this.owners) this.release(owner);
+    } finally {
+      this.db.close();
+      this.closed = true;
+    }
+  }
+
+  private one<T>(sql: string, ...args: SQLInputValue[]): T | undefined {
+    try {
+      const row = this.db.prepare(sql).get(...args);
+      return row && decode<T>(row);
+    } catch (error) {
+      throw stateError(error);
+    }
+  }
+
+  private all<T>(sql: string, ...args: SQLInputValue[]): T[] {
+    try {
+      return this.db
+        .prepare(sql)
+        .all(...args)
+        .map(row => decode<T>(row));
+    } catch (error) {
+      throw stateError(error);
+    }
+  }
+
+  private run(sql: string, ...args: SQLInputValue[]) {
+    try {
+      return this.db.prepare(sql).run(...args).changes;
+    } catch (error) {
+      throw stateError(error);
+    }
+  }
+
+  // Only synchronous local operations belong inside an immediate transaction.
+  // A project lock survives the COMMIT, allowing network I/O outside SQLite.
+  private transaction<T>(work: () => T): T {
+    try {
+      this.db.exec("BEGIN IMMEDIATE");
+      try {
+        const result = work();
+        this.db.exec("COMMIT");
+        return result;
+      } catch (error) {
+        this.db.exec("ROLLBACK");
+        throw error;
+      }
+    } catch (error) {
+      throw stateError(error);
+    }
+  }
+
+  getBinding(alias: string): ProjectBinding | undefined {
+    const row = this.one<BindingRow>("SELECT * FROM project_bindings WHERE alias=?", alias);
+    return row && decodeBinding(row);
+  }
+
+  listBindings(): ProjectBinding[] {
+    return this.all<BindingRow>("SELECT * FROM project_bindings ORDER BY alias").map(decodeBinding);
+  }
+
+  saveBinding(binding: ProjectBinding, options: { createOnly?: boolean } = {}): void {
+    const { origin, projectId } = canonicalIdentity(binding);
+    const { alias, localRoot, workspaceId, syncBackend, reviewPolicy, defaultRoot, roots, profile } = binding;
+    this.transaction(() => {
+      const previous = this.getBinding(alias);
+      if (previous && options.createOnly) {
+        throw new OverleafMcpError("INVALID_ARGS", "This alias is already bound.");
+      }
+      if (previous && !isDeepStrictEqual(previous, binding)) {
+        // Even an ignore or review policy change invalidates a preview, but
+        // preserve the base unless the underlying association has changed.
+        const resetBase =
+          projectKey(previous) !== projectKey(binding) ||
+          previous.syncBackend !== syncBackend ||
+          previous.workspaceId !== workspaceId ||
+          previous.localRoot !== localRoot ||
+          previous.profile !== profile;
+        this.invalidate(previous, resetBase);
+      }
+      this.run(
+        `INSERT OR REPLACE INTO project_bindings
+        (alias,origin,projectId,localRoot,workspaceId,syncBackend,reviewPolicy,defaultRoot,roots,profile,include,exclude)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+        validateAlias(alias),
+        origin,
+        projectId,
+        localRoot ?? null,
+        workspaceId,
+        syncBackend,
+        parseReviewPolicy(reviewPolicy),
+        defaultRoot === undefined ? null : validateProjectRelativePath(defaultRoot),
+        JSON.stringify(roots.map(root => validateProjectRelativePath(root))),
+        validateProfile(profile),
+        JSON.stringify(binding.include),
+        JSON.stringify(binding.exclude),
+      );
+    });
+  }
+
+  private invalidate(binding: ProjectIdentity, resetBase: boolean): void {
+    const key = projectKey(binding);
+    this.run("DELETE FROM change_sets WHERE projectKey=? AND consumedAt IS NULL", key);
+    if (resetBase) this.run("DELETE FROM sync_baselines WHERE projectKey=?", key);
+  }
+
+  removeBinding(alias: string): boolean {
+    return this.transaction(() => {
+      const previous = this.getBinding(alias);
+      if (!previous) return false;
+      this.invalidate(previous, true);
+      this.run("DELETE FROM project_bindings WHERE alias=?", alias);
+      return true;
+    });
+  }
+
+  saveBaseline(record: SyncBaseline): void {
+    this.run(
+      `INSERT OR REPLACE INTO sync_baselines
+      (projectKey,path,kind,sha256,baseBlobId,docId,docVersion,otType,fileId,gitCommit,updatedAt)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+      record.projectKey,
+      validateProjectRelativePath(record.path),
+      record.kind,
+      record.sha256,
+      record.baseBlobId,
+      record.docId ?? null,
+      record.docVersion ?? null,
+      record.otType ?? null,
+      record.fileId ?? null,
+      record.gitCommit ?? null,
+      record.updatedAt,
+    );
+  }
+
+  getBaseline(key: string, path: string): SyncBaseline | undefined {
+    return this.one(
+      "SELECT * FROM sync_baselines WHERE projectKey=? AND path=?",
+      key,
+      validateProjectRelativePath(path),
+    );
+  }
+
+  listBaselines(key: string): SyncBaseline[] {
+    return this.all("SELECT * FROM sync_baselines WHERE projectKey=? ORDER BY path", key);
+  }
+
+  acquireProjectLock(identity: ProjectIdentity): () => void {
+    const { origin, projectId } = canonicalIdentity(identity);
+    const owner = randomUUID();
+    this.transaction(() => {
+      const lock = this.one<{ pid: number }>(
+        "SELECT pid FROM project_locks WHERE origin=? AND projectId=?",
+        origin,
+        projectId,
+      );
+      if (lock && !isDead(lock.pid)) throw busy();
+      this.run(
+        `INSERT OR REPLACE INTO project_locks(origin,projectId,pid,owner,acquiredAt)
+        VALUES(?,?,?,?,?)`,
+        origin,
+        projectId,
+        process.pid,
+        owner,
+        Date.now(),
+      );
+    });
+    this.owners.add(owner);
+    return () => this.release(owner);
+  }
+
+  private release(owner: string): void {
+    if (this.owners.has(owner)) {
+      this.run("DELETE FROM project_locks WHERE owner=?", owner);
+      this.owners.delete(owner);
+    }
+  }
+
+  createChangeSet(
+    input: Pick<ChangeSetRecord, "projectKey" | "direction" | "transport" | "planJson">,
+  ): ChangeSetRecord {
+    const record = {
+      changeSetId: randomUUID(),
+      projectKey: input.projectKey,
+      direction: input.direction,
+      transport: input.transport,
+      planJson: metadataJson(input.planJson),
+      expiresAt: Date.now() + this.config.changeSetTtlMs,
+    };
+    this.run(
+      `INSERT INTO change_sets(changeSetId,projectKey,direction,transport,planJson,expiresAt)
+      VALUES(?,?,?,?,?,?)`,
+      record.changeSetId,
+      record.projectKey,
+      record.direction,
+      record.transport,
+      record.planJson,
+      record.expiresAt,
+    );
+    return record;
+  }
+
+  getChangeSet(id: string): ChangeSetRecord | undefined {
+    return this.one("SELECT * FROM change_sets WHERE changeSetId=?", id);
+  }
+
+  consumeChangeSet(id: string): ChangeSetRecord {
+    return this.transaction(() => this.consume(id));
+  }
+
+  private consume(id: string, publicationId?: string): ChangeSetRecord {
+    const plan = this.getChangeSet(id);
+    const now = Date.now();
+    if (plan?.consumedAt !== undefined) {
+      throw new OverleafMcpError("CHANGESET_CONSUMED", "This change set has already been used.", {
+        details: { publicationId: plan.publicationId },
+      });
+    }
+    if (!plan || plan.expiresAt <= now) {
+      throw new OverleafMcpError("CHANGESET_EXPIRED", "Preview the changes again before applying.");
+    }
+    this.run(
+      "UPDATE change_sets SET consumedAt=?, publicationId=? WHERE changeSetId=?",
+      now,
+      publicationId ?? null,
+      id,
+    );
+    return { ...plan, consumedAt: now, publicationId };
+  }
+
+  createPublication(changeSetId: string, ops: Pick<PublicationOpRecord, "path" | "kind">[]): PublicationRecord {
+    return this.transaction(() => {
+      const publicationId = randomUUID();
+      const plan = this.consume(changeSetId, publicationId);
+      if (plan.direction !== "publish" || !ops.length) {
+        throw new OverleafMcpError("INVALID_ARGS", "Expected a publish plan with at least one operation.");
+      }
+      const now = Date.now();
+      this.run(
+        `INSERT INTO publications(publicationId,projectKey,changeSetId,status,createdAt,updatedAt)
+        VALUES(?,?,?,'pending',?,?)`,
+        publicationId,
+        plan.projectKey,
+        changeSetId,
+        now,
+        now,
+      );
+      ops.forEach((op, index) => {
+        this.run(
+          `INSERT INTO publication_ops(publicationId,opIndex,path,kind,status,updatedAt)
+          VALUES(?,?,?,?,'pending',?)`,
+          publicationId,
+          index,
+          validateProjectRelativePath(op.path),
+          op.kind,
+          now,
+        );
+      });
+      return {
+        publicationId,
+        projectKey: plan.projectKey,
+        changeSetId,
+        status: "pending",
+        createdAt: now,
+        updatedAt: now,
+      };
+    });
+  }
+
+  getPublication(id: string): PublicationRecord | undefined {
+    return this.one("SELECT * FROM publications WHERE publicationId=?", id);
+  }
+
+  listUnfinishedPublications(key: string): PublicationRecord[] {
+    return this.all(
+      `SELECT * FROM publications WHERE projectKey=?
+      AND status IN ('pending','in_flight','unknown','partial') ORDER BY createdAt`,
+      key,
+    );
+  }
+
+  listPublicationOps(id: string): PublicationOpRecord[] {
+    return this.all("SELECT * FROM publication_ops WHERE publicationId=? ORDER BY opIndex", id);
+  }
+
+  updatePublicationOp(
+    id: string,
+    index: number,
+    status: Exclude<PublicationStatus, "pending" | "partial">,
+    errorCode?: OverleafErrorCode,
+  ): void {
+    this.transaction(() => {
+      const states = this.listPublicationOps(id).map(op => op.status);
+      const expected = status === "in_flight" || status === "skipped" ? "pending" : "in_flight";
+      if (states[index] !== expected) {
+        throw new OverleafMcpError("INVALID_ARGS", "Invalid publication operation transition.");
+      }
+      const now = Date.now();
+      states[index] = status;
+      this.run(
+        "UPDATE publication_ops SET status=?, errorCode=?, updatedAt=? WHERE publicationId=? AND opIndex=?",
+        status,
+        errorCode ?? null,
+        now,
+        id,
+        index,
+      );
+      this.run(
+        "UPDATE publications SET status=?, updatedAt=? WHERE publicationId=?",
+        publicationStatus(states),
+        now,
+        id,
+      );
+    });
+  }
+
+  saveBuild(input: Omit<BuildRecord, "expiresAt">): BuildRecord[] {
+    return this.transaction(() => {
+      this.run(
+        `INSERT INTO builds(buildId,projectKey,snapshotId,buildIdentityHash,root,target,engine,status,
+        summaryJson,remoteContextJson,buildDir,expiresAt) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+        input.buildId,
+        input.projectKey,
+        input.snapshotId,
+        input.buildIdentityHash,
+        validateProjectRelativePath(input.root),
+        input.target,
+        input.engine,
+        input.status,
+        metadataJson(input.summaryJson),
+        input.remoteContextJson === undefined ? null : metadataJson(input.remoteContextJson),
+        input.buildDir,
+        Date.now() + this.config.buildTtlMs,
+      );
+      return this.pruneBuilds();
+    });
+  }
+
+  getBuild(id: string): BuildRecord | undefined {
+    return this.one("SELECT * FROM builds WHERE buildId=? AND expiresAt>?", id, Date.now());
+  }
+
+  // The artifact manager owns filesystem cleanup. Never recursively delete a path from a DB row.
+  pruneBuilds(): BuildRecord[] {
+    const now = Date.now();
+    return this.all(
+      `DELETE FROM builds WHERE expiresAt<=? OR rowid IN
+      (SELECT rowid FROM builds WHERE expiresAt>? ORDER BY rowid DESC LIMIT -1 OFFSET ?) RETURNING *`,
+      now,
+      now,
+      MAX_RETAINED_BUILDS,
+    );
+  }
+}
