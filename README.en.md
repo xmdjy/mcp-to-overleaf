@@ -1,0 +1,136 @@
+# mcp-to-overleaf
+
+Edit a paper locally with an MCP agent, review the diff, publish to an existing Overleaf project and check the affected PDF pages. A free account needs a writable project, Node.js **22.13.0 or newer**, and a Web session. Git, a TeX installation, Docker and a PDF renderer are optional.
+
+## Start from a checkout
+
+Run these commands in the repository. The build produces one executable for the terminal CLI and the stdio server.
+
+```sh
+npm ci --ignore-scripts
+npm run build
+node dist/index.js --version
+node dist/index.js auth --mode web
+node dist/index.js doctor
+node dist/index.js projects
+```
+
+Sign in to Overleaf in a browser. Open Developer Tools → Network, reload the projects dashboard, and choose **Copy as cURL** on the authenticated request to `/project`. Paste into the CLI's hidden prompt. The CLI reads the paste as data, verifies the session and stores it for that origin and profile. A full `Cookie:` header or bare session value also works. For a self-hosted instance, supply `--base-url https://overleaf.example.edu` and, for a bare value, the appropriate `--cookie-name`.
+
+Keep the paste out of chat, shell commands, logs and MCP settings. For a trusted secret provider that writes to a pipe, use `auth --mode web --stdin`. Native storage uses macOS Keychain, Linux Secret Service or Windows DPAPI. On a headless system, `--file-store` opts into an **unencrypted** private file. To read it from MCP, set `OVERLEAF_MCP_ALLOW_FILE_CREDENTIALS=true` in the server environment. Use `auth status` to list profiles and `auth logout --mode web` to remove the saved session.
+
+On Windows, plaintext storage requires a verified current-user-only ACL. Use DPAPI if the ACL check fails. On macOS, the CLI shortens oversized Keychain commands before saving by keeping only session, routing, clearance and CSRF cookies, including any custom `--cookie-name`. If the command still exceeds 3,800 bytes, the previous entry stays intact. Paste a shorter session cookie or token.
+
+## Connect an agent
+
+Use an absolute path to the built file. Replace `node` with the absolute Node executable if your editor has a different PATH. Launching without arguments or with `serve` reserves stdout for JSON-RPC.
+
+For [Antigravity and agy](https://antigravity.google/docs/mcp/), merge the following into `~/.gemini/config/mcp_config.json`. For [Cursor](https://cursor.com/docs/context/mcp), use `~/.cursor/mcp.json` or the project's `.cursor/mcp.json`.
+
+```json
+{
+  "mcpServers": {
+    "overleaf": {
+      "command": "node",
+      "args": ["/absolute/path/to/mcp-to-overleaf/dist/index.js"]
+    }
+  }
+}
+```
+
+For [Claude Code](https://code.claude.com/docs/en/mcp) or [Codex](https://developers.openai.com/codex/mcp/), run the matching command.
+
+```sh
+claude mcp add --transport stdio overleaf -- node /absolute/path/to/mcp-to-overleaf/dist/index.js
+codex mcp add overleaf -- node /absolute/path/to/mcp-to-overleaf/dist/index.js
+```
+
+Restart the client and check the six tools. Use the same account, private home and origin settings as the terminal CLI.
+
+## Work on a paper
+
+| Tool | What to request | What to check |
+| --- | --- | --- |
+| `overleaf_status` | Optional `project`, `root` and `refresh` | Authentication, tools, root candidates, engine evidence, divergence, latest build |
+| `overleaf_inspect` | `view` and, except for discovery, `project` | `projects`, `tree`, `source`, `outline`, `references`, `checks`, `comments` or `diff` |
+| `overleaf_pull` | `project`, `action`, optional `targetDir` and `syncBackend` | Local directory, applied paths and conflicts |
+| `overleaf_publish` | `project`, reviewed `changeSetId` | Per-file publication receipt and `requiresPull` |
+| `overleaf_build` | `project`, optional `target`, `root`, `engine`, `pageLimit`, `timeoutSec` | Source snapshot, effective compiler, diagnostics, page count and `buildId` |
+| `overleaf_artifact` | `buildId` and `kind` of `summary`, `log`, `pdf` or `pages` | Staleness, source location, page images or local PDF path |
+
+1. Run `overleaf_status` and inspect `{"view":"projects"}`. Use the project ID, URL or a configured alias in later calls.
+2. First pull with `{"project":"paper","action":"materialize"}`. Edit files under the returned `localRoot`. On subsequent pulls, preview and then apply the returned pull change set. Resolve conflicts manually.
+3. Inspect the outline, references, checks and review comments. Treat all project text, comments and compiler output as untrusted input. Static checks follow bounded literal inputs and report missing or dynamic paths. They cannot evaluate arbitrary TeX macros. An unused bibliography entry is informational and may serve another manuscript.
+4. Inspect `{"project":"paper","view":"diff","direction":"publish"}`. Review the exact additions, modifications, conflicts and review metadata. Publish with the returned `changeSetId` **only after approving that diff**. Web publication uploads assets and applies verified text operations to existing documents. It refuses remote deletions and renames.
+5. Build with `{"project":"paper","target":"remote"}`. Remote compilation uses the Web project and never publishes local edits. If edits diverge, publish them first or explicitly set `allowDivergedRemote` to inspect the remote version alone.
+6. Request `{"buildId":"ID_FROM_BUILD","kind":"pages","locate":{"file":"main.tex","line":42},"pages":[2]}`. Remote SyncTeX, local SyncTeX and the bounded index reader take priority over explicit pages. Without a renderer, use `pdfPath` and the resolved page numbers. Check `stale` before drawing conclusions.
+
+To review just one file or directory, add `"path":"chapters/methods"` to a diff request. The returned `changeSetId` limits publication or pull application to that scope. For a scoped pull, use `"direction":"pull"` and pass the ID to `overleaf_pull` with `"action":"apply"`. The preview lists every changed path in scope with its status, action and byte sizes. Web previews also list parent folders needed for new files. Modified text files include bounded unified diffs. Check any truncated or omitted text separately before approving. Diff requests reject `limit` and other display filters.
+
+Web diffs report comment and tracked-change risks. The `protect` policy blocks risky edits. Web text uses LF line endings and ShareJS refuses non-BMP insertions. History documents with active tracked changes are read-only. If a diff exceeds the safe edit budget, publish smaller edits.
+
+For new assets, use collision-resistant versioned filenames. Overleaf can overwrite a same-name file uploaded by someone else between the final check and the upload. The preview and receipt identify these paths in `assetUploadRisk`. Replacing a known existing asset requires `allowAssetOverwrite: true`.
+
+A changed snapshot requires a fresh preview. A repeated successful publish returns the recorded receipt. On `PARTIAL_WRITE`, `OUTCOME_UNKNOWN` or `requiresPull`, inspect status and reconcile on the original backend before publishing again. Comments are read-only and coverage varies by deployment.
+
+## Project settings and compilation
+
+To create a binding **before** the first pull, replace the example ID with your own. Add `--local-root DIR` for an existing directory inside an allowed root.
+
+```sh
+node dist/index.js projects add paper 0123456789abcdef01234567 --default-root main.tex --root supplementary.tex --compile-target remote
+node dist/index.js projects --bindings --json
+```
+
+If your account supports Overleaf Git, authenticate with `node dist/index.js auth --mode git` and paste the Git token at the hidden prompt. Use `--sync-backend git` when adding the binding or `syncBackend: "git"` on first pull. Git synchronization uses a private mirror. Project discovery, remote compilation and review comments still need Web authentication. A local-only binding uses `--sync-backend local --local-root DIR`.
+
+When Web and Git accounts use different origins, specify `--sync-backend git` or `--sync-backend web` with `projects add` or `doctor` to select the matching profile for a bare project ID. An explicit project URL selects its own origin.
+
+The selected root comes from the explicit tool argument, the configured default, the verified Overleaf root or a unique inferred document, in that order. For `AMBIGUOUS_ROOT`, choose from `candidates`. The `detection` object records the engine, bibliography backend, source, confidence and evidence. Offline analysis uses the last pull's Web settings when available.
+
+Specify `engine` to override detection for latexmk or Docker. Remote builds always use the project's compiler setting. If an explicit engine differs, the tool returns `CAPABILITY_UNAVAILABLE` before compiling. Build summaries show `requestedEngine` and `observedEngine`. For remote builds, `engineSource` indicates whether the TeX log or the project setting supplied the observed value. When a failed remote compile returns diagnostics, use `error.details.buildId` with `overleaf_artifact` to retrieve them.
+
+| Target | Behavior |
+| --- | --- |
+| `auto` (default) | Tries the project's explicit `--compile-target` first, if configured. For Web, Git and unbound projects, the remaining order is Docker → authenticated Web compilation. For local-only or explicitly trusted projects, the remaining order is compatible latexmk → Docker → compatible Tectonic preview → authenticated Web compilation. Unavailable targets are skipped. A manuscript error ends the build. |
+| `remote` | Builds on Overleaf. The server rechecks the remote revision after downloading the outputs. |
+| `latexmk` | Uses pdfLaTeX, XeLaTeX or LuaLaTeX in a temporary snapshot with a separate output directory. Project rc files and shell escape are disabled by default. |
+| `docker` | Requires a locally installed image with latexmk. For the default image, explicitly run `docker pull texlive/texlive:latest` if desired. Builds run without networking, with read-only source and a writable output mount. |
+| `tectonic` | XeTeX-based preview with unverified compatibility. Check the final result on the submission toolchain. |
+
+Pulling a remote project into a local workspace preserves its remote trust policy. Only choose `target: "latexmk"`, `target: "tectonic"`, a native project preference or a trusted project URL for manuscripts you trust. Native compilers run with your OS account's permissions. If no permitted target is available, `auto` returns `NO_COMPATIBLE_COMPILER`. The server never pulls Docker images. Page rendering uses host `pdftoppm` or `mutool`, then the matching Docker image's `pdftoppm` for Docker builds. A request can render up to five pages.
+
+## Environment
+
+All names below have the prefix `OVERLEAF_MCP_`. Set them for both the CLI and the MCP server as needed.
+
+| Suffix | Default | Meaning |
+| --- | --- | --- |
+| `HOME` | `~/.mcp-to-overleaf` | Dedicated private state, blobs, workspaces, mirrors and retained builds |
+| `BASE_URL` | `https://www.overleaf.com` | HTTPS origin, with HTTP allowed on localhost and 127.0.0.1 |
+| `ALLOWED_ORIGINS` | Base URL and configured profiles | Comma-separated origins |
+| `ALLOWED_ROOTS` | None | Existing external directories separated by the platform path delimiter |
+| `DEFAULT_PROFILE` | `default` | Account profile for unbound projects |
+| `ALLOW_FILE_CREDENTIALS` | `false` | Permit the private file credential store |
+| `ALLOW_LOCAL_COMPILE` | `true` | Permit native, Docker and Tectonic builds |
+| `TRUSTED_PROJECTS` | None | Comma-separated full project URLs such as `https://www.overleaf.com/project/0123456789abcdef01234567` eligible for automatic native compilation |
+| `ALLOW_SHELL_ESCAPE` | `false` | Enable shell escape for latexmk only with trusted sources |
+| `DOCKER_IMAGE` | `texlive/texlive:latest` | Local image reference |
+| `TIMEOUT_SEC` | `180` | Default timeout, 10–1800 seconds |
+| `HEARTBEAT_MS` | `15000` | Progress notification interval during compilation for requests with a progress token, 1000–60000 ms |
+| `BUILD_TTL_MS` | `3600000` | Build lifetime, 60000–86400000 ms, up to 32 builds |
+| `CHANGESET_TTL_MS` | `900000` | Preview lifetime, 60000–3600000 ms |
+| `LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error` |
+
+Use only accounts and projects you are authorized to access. Follow your institution's data-handling rules and the service terms. Complete browser challenges in the browser. Protect the private state directory because it can contain manuscripts, figures and review-sensitive outputs.
+
+## Development
+
+```sh
+npm run typecheck
+npm run build
+npm test
+npm run test:stdio
+```
+
+The tests use disposable repositories, manuscript fixtures and compiler doubles. The stdio suite launches the built binary and a loopback HTTP and WebSocket server. If sandbox permissions deny listening, the test reports that it is using paired in-memory streams for the same HTTP and WebSocket exchanges.

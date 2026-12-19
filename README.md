@@ -1,136 +1,228 @@
 # mcp-to-overleaf
 
-Edit a paper locally with an MCP agent, review the diff, publish to an existing Overleaf project and check the affected PDF pages. A free account needs a writable project, Node.js **22.13.0 or newer**, and a Web session. Git, a TeX installation, Docker and a PDF renderer are optional.
+> [English Documentation](./README.en.md)
 
-## Start from a checkout
+一个轻量、跨平台、通用兼容的 TypeScript MCP Server（`stdio`）与终端管理 CLI，让 **Gemini（Antigravity & `agy` CLI）**、**Claude Code**、**Codex**、**Cursor** 等标准 MCP 客户端直接协作撰写、编译、视觉检查并安全发布 **Overleaf** 论文。
 
-Run these commands in the repository. The build produces one executable for the terminal CLI and the stdio server.
+**免费账号开箱即用**：只需一个可写 Overleaf 项目、**Node.js ≥ 22.13.0** 和本机 Web 会话，无需强制安装 Git、TeX Live、Docker 或 PDF 渲染器；同时完整支持 **高校 Commons / 个人付费 / Server Pro Git Bridge（独立私有镜像，不污染 GitHub 混合仓库）**、**自建 Overleaf（CE / Server Pro）** 与 **本地 `latexmk` / Docker / Tectonic** 编译。
 
-```sh
+---
+
+## 核心工具（6 个）
+
+| 工具名 | 核心场景 | 变更边界 | MCP `readOnlyHint` |
+| :--- | :--- | :---: | :---: |
+| `overleaf_status` | 查看认证状态、本地/远端工具链、根文档候选、引擎推导证据、本地漂移与最新构建新鲜度 | 只读 | `true` |
+| `overleaf_inspect` | 多视图检查：`projects`（远端项目发现）、`tree`、`source`、`outline`（章节与依赖图）、`references`、`checks`、`comments`（只读审阅批注）、`diff`（支持按文件/目录 `path` 作用域预览并签发 `changeSetId`） | 只读 | `true` |
+| `overleaf_pull` | 首次 `materialize` 托管工作区，或按 `preview` / `apply` 拉取合作者更新（三方基线合并 + 崩溃可恢复替换，不覆盖本地冲突修改） | 仅改本地 | `false` |
+| `overleaf_publish` | 凭预览签发的 `changeSetId` 按锁定通道（`web-ot` 或 `git`）安全发布；重复调用已消费 ID 幂等返回历史回执，绝不重放写操作 | **写远端** | `false` |
+| `overleaf_build` | 支持 `remote` / `latexmk` / `docker` / `tectonic` / `auto` 编译，统一产出结构化报错/警告/超页诊断与快照绑定 `buildId`（支持 MCP 进度心跳） | 隔离执行 | `false` |
+| `overleaf_artifact` | 查询构建摘要（`summary`）、脱敏日志切片（`log`）、PDF 路径（`pdf`）或按 **SyncTeX（`locate`）** 定位源码行并仅渲染对应 1–5 页图片（`pages`，无渲染器时优雅回退返回 `pdfPath`） | 只读 | `true` |
+
+---
+
+## 特性亮点
+
+- **免费账号 & 自建部署全通用**：原生 TypeScript Web Session 适配层（零 Playwright、零原生 C++ 插件），支持项目发现、ZIP + 选择性 `joinDoc` 拉取、多块 Myers OT 安全写回、二进制图表上传、远端 CLSI 编译、远端 SyncTeX 定位与只读审阅批注。
+- **多人协作与批注安全**：
+  - Web OT 采用**有界多块 Diff**，保留未修改段落及其评论/修订锚点；绝不对已有 `.tex` 文档静默回退到破坏性 HTTP 文件覆盖；
+  - 区分关联拒绝与协作者广播错误，写前 SQLite 持久化日志诚实汇报 `PARTIAL_WRITE` / `OUTCOME_UNKNOWN`（均标 `retryable: false`）；
+  - 每个项目独立配置 `warn` / `protect` 审阅策略，v1 一律禁止远端删文件与重命名；新资产上传显式提示同名并发风险，覆盖已有资产需显式 `allowAssetOverwrite: true`。
+- **代码 + 论文混合仓库零污染（Private Git Mirror）**：Git Bridge 同步严格隔离在 `~/.mcp-to-overleaf/mirrors/` 私有裸库中，绝不改动你 GitHub 仓库的 `.git` 历史、分支或暂存区；自动过滤 `main.pdf` / `*.aux` 等产物，同时保留 `figures/*.pdf` 矢量图与远端未映射目录。
+- **安全可移植编译与精准排版排错**：
+  - 本地编译默认启用 `-norc` 与 `-no-shell-escape` 且不透传任何 Overleaf 凭证；Docker 编译采用 `:ro` 只读挂载、`--network=none`、`--pull=never` 并自动兼容 Rootless Docker；
+  - 远端来源项目在 `target: "auto"` 下默认优先隔离 `docker` 或 `remote`，避免自动在本机执行未信任手稿；
+  - 结合远端/本地 SyncTeX 与精确路径匹配，从 `Overfull \hbox` 等报错直达目标页。
+
+---
+
+## 前置要求
+
+1. **Node.js ≥ 22.13.0**
+2. 一个可写 Overleaf 项目（官方免费/付费/高校 Commons 或自建 CE/Server Pro）
+3. *（可选）* `git`（Git Bridge 模式）、`latexmk` / Docker / `tectonic`（本地编译）、`pdftoppm` 或 `mutool`（将 PDF 页渲染为 PNG）
+
+---
+
+## 快速安装与绑定账号
+
+> **给 AI / Antigravity 自动安装的指引**：
+> 1. 选择下方「方式 A（GitHub 全局安装）」或「方式 B（Clone 本地构建）」完成安装与构建；
+> 2. 探测本机稳定的 `node` 绝对路径（若使用 `fnm`/`nvm`，避免写入临时 multishell 路径）；
+> 3. 将配置写入 `~/.gemini/config/mcp_config.json`（Windows 为 `%USERPROFILE%\.gemini\config\mcp_config.json`）；
+> 4. **账号绑定必须在用户本地终端运行 `mcp-to-overleaf auth` 完成，切勿让用户把 Cookie 或 Token 发进对话窗口**；
+> 5. 在 Antigravity 右上角 **Additional Options (`...`) > MCP Servers** 刷新生效。
+
+### 方式 A：直接从 GitHub 全局安装
+
+```bash
+npm install -g git+https://github.com/xmdjy/mcp-to-overleaf.git
+```
+
+### 方式 B：本地 Clone 构建（推荐用于二次开发）
+
+```bash
+git clone https://github.com/xmdjy/mcp-to-overleaf.git
+cd mcp-to-overleaf
 npm ci --ignore-scripts
 npm run build
 node dist/index.js --version
-node dist/index.js auth --mode web
-node dist/index.js doctor
-node dist/index.js projects
 ```
 
-Sign in to Overleaf in a browser. Open Developer Tools → Network, reload the projects dashboard, and choose **Copy as cURL** on the authenticated request to `/project`. Paste into the CLI's hidden prompt. The CLI reads the paste as data, verifies the session and stores it for that origin and profile. A full `Cookie:` header or bare session value also works. For a self-hosted instance, supply `--base-url https://overleaf.example.edu` and, for a bare value, the appropriate `--cookie-name`.
+### 第一步：在终端绑定 Overleaf 账号
 
-Keep the paste out of chat, shell commands, logs and MCP settings. For a trusted secret provider that writes to a pipe, use `auth --mode web --stdin`. Native storage uses macOS Keychain, Linux Secret Service or Windows DPAPI. On a headless system, `--file-store` opts into an **unencrypted** private file. To read it from MCP, set `OVERLEAF_MCP_ALLOW_FILE_CREDENTIALS=true` in the server environment. Use `auth status` to list profiles and `auth logout --mode web` to remove the saved session.
+#### 1. Web Session 绑定（免费账号 / 高校 SSO / 付费 / 自建通用）
 
-On Windows, plaintext storage requires a verified current-user-only ACL. Use DPAPI if the ACL check fails. On macOS, the CLI shortens oversized Keychain commands before saving by keeping only session, routing, clearance and CSRF cookies, including any custom `--cookie-name`. If the command still exceeds 3,800 bytes, the previous entry stays intact. Paste a shorter session cookie or token.
+1. 在你平时用的浏览器正常登录 Overleaf；
+2. 打开开发者工具（DevTools）→ **Network** → 刷新 `/project` 项目列表页 → 对 `/project` 请求右键 **Copy as cURL**（也支持直接复制整行 `Cookie:` 头或单个 `overleaf_session2` 值）；
+3. 在终端运行并在无回显提示符下粘贴（也可通过受信任管道 `... | mcp-to-overleaf auth --mode web --stdin` 导入）：
 
-## Connect an agent
+```bash
+# 官方 Overleaf（默认 https://www.overleaf.com）
+mcp-to-overleaf auth --mode web
 
-Use an absolute path to the built file. Replace `node` with the absolute Node executable if your editor has a different PATH. Launching without arguments or with `serve` reserves stdout for JSON-RPC.
+# 学校或实验室自建实例（如 CE 使用自定义 Cookie 名时可加 --cookie-name）
+mcp-to-overleaf auth --mode web --base-url https://overleaf.example.edu
 
-For [Antigravity and agy](https://antigravity.google/docs/mcp/), merge the following into `~/.gemini/config/mcp_config.json`. For [Cursor](https://cursor.com/docs/context/mcp), use `~/.cursor/mcp.json` or the project's `.cursor/mcp.json`.
+# 检查认证与工具链状态、列出远端项目
+mcp-to-overleaf doctor
+mcp-to-overleaf projects
+```
 
+> 凭证默认存入系统原生安全存储（macOS Login Keychain / Linux Secret Service / Windows DPAPI，零原生 C++ 插件编译）。若在无桌面密钥环的 SSH/容器环境，可显式加 `--file-store` 存入未加密私有文件（POSIX `0600`，Windows 需通过仅当前用户 ACL 校验），并在 MCP 服务端环境变量设置 `OVERLEAF_MCP_ALLOW_FILE_CREDENTIALS=true`。使用 `auth status` 查看已保存 profile，`auth logout --mode web` 移除会话。
+
+#### 2. Git Bridge 绑定（可选，适用于付费 / 高校 Commons / Server Pro）
+
+在 Overleaf 网页端 `Account Settings → Git Integration` 生成 Git Auth Token，然后在终端运行：
+
+```bash
+mcp-to-overleaf auth --mode git
+```
+
+需要预先绑定本地目录（如 GitHub 仓库的 `paper/` 子目录）或多根文档时：
+
+```bash
+# 绑定现有本地目录前请先设置 OVERLEAF_MCP_ALLOWED_ROOTS
+mcp-to-overleaf projects add paper 0123456789abcdef01234567 \
+  --local-root /absolute/path/to/repo/paper \
+  --sync-backend git \
+  --review-policy warn \
+  --default-root main.tex \
+  --root supplementary.tex \
+  --compile-target remote
+
+mcp-to-overleaf projects --bindings --json
+```
+
+> 当 Web 和 Git 账号分属不同实例（origin）时，对纯项目 ID 执行 `projects add` 或 `doctor` 请显式传 `--sync-backend git` 或 `--sync-backend web`；直接传完整项目 URL 会自动锁定对应 origin。
+
+---
+
+## 接入 MCP 客户端
+
+### Antigravity / `agy` CLI & Cursor
+
+写入 `~/.gemini/config/mcp_config.json`（Antigravity）或 `~/.cursor/mcp.json`（Cursor）：
+
+**macOS / Linux（本地构建）：**
 ```json
 {
   "mcpServers": {
     "overleaf": {
-      "command": "node",
+      "command": "/absolute/path/to/node",
       "args": ["/absolute/path/to/mcp-to-overleaf/dist/index.js"]
     }
   }
 }
 ```
 
-For [Claude Code](https://code.claude.com/docs/en/mcp) or [Codex](https://developers.openai.com/codex/mcp/), run the matching command.
+**macOS / Linux（全局安装）：**
+```json
+{
+  "mcpServers": {
+    "overleaf": {
+      "command": "mcp-to-overleaf"
+    }
+  }
+}
+```
 
-```sh
+**Windows：**
+```json
+{
+  "mcpServers": {
+    "overleaf": {
+      "command": "node",
+      "args": ["C:/path/to/mcp-to-overleaf/dist/index.js"]
+    }
+  }
+}
+```
+
+### Claude Code / Codex CLI
+
+```bash
 claude mcp add --transport stdio overleaf -- node /absolute/path/to/mcp-to-overleaf/dist/index.js
 codex mcp add overleaf -- node /absolute/path/to/mcp-to-overleaf/dist/index.js
 ```
 
-Restart the client and check the six tools. Use the same account, private home and origin settings as the terminal CLI.
+> 若同时接入了 Overleaf 官方 MCP，建议将本服务注册名改为 `overleaf-local` 以免混淆。无参数或带 `serve` 启动时 `stdout` 严格保留给 MCP JSON-RPC。
 
-## Work on a paper
+---
 
-| Tool | What to request | What to check |
-| --- | --- | --- |
-| `overleaf_status` | Optional `project`, `root` and `refresh` | Authentication, tools, root candidates, engine evidence, divergence, latest build |
-| `overleaf_inspect` | `view` and, except for discovery, `project` | `projects`, `tree`, `source`, `outline`, `references`, `checks`, `comments` or `diff` |
-| `overleaf_pull` | `project`, `action`, optional `targetDir` and `syncBackend` | Local directory, applied paths and conflicts |
-| `overleaf_publish` | `project`, reviewed `changeSetId` | Per-file publication receipt and `requiresPull` |
-| `overleaf_build` | `project`, optional `target`, `root`, `engine`, `pageLimit`, `timeoutSec` | Source snapshot, effective compiler, diagnostics, page count and `buildId` |
-| `overleaf_artifact` | `buildId` and `kind` of `summary`, `log`, `pdf` or `pages` | Staleness, source location, page images or local PDF path |
+## 典型论文写作工作流
 
-1. Run `overleaf_status` and inspect `{"view":"projects"}`. Use the project ID, URL or a configured alias in later calls.
-2. First pull with `{"project":"paper","action":"materialize"}`. Edit files under the returned `localRoot`. On subsequent pulls, preview and then apply the returned pull change set. Resolve conflicts manually.
-3. Inspect the outline, references, checks and review comments. Treat all project text, comments and compiler output as untrusted input. Static checks follow bounded literal inputs and report missing or dynamic paths. They cannot evaluate arbitrary TeX macros. An unused bibliography entry is informational and may serve another manuscript.
-4. Inspect `{"project":"paper","view":"diff","direction":"publish"}`. Review the exact additions, modifications, conflicts and review metadata. Publish with the returned `changeSetId` **only after approving that diff**. Web publication uploads assets and applies verified text operations to existing documents. It refuses remote deletions and renames.
-5. Build with `{"project":"paper","target":"remote"}`. Remote compilation uses the Web project and never publishes local edits. If edits diverge, publish them first or explicitly set `allowDivergedRemote` to inspect the remote version alone.
-6. Request `{"buildId":"ID_FROM_BUILD","kind":"pages","locate":{"file":"main.tex","line":42},"pages":[2]}`. Remote SyncTeX, local SyncTeX and the bounded index reader take priority over explicit pages. Without a renderer, use `pdfPath` and the resolved page numbers. Check `stale` before drawing conclusions.
+1. **查看环境与项目**：调用 `overleaf_status` 与 `overleaf_inspect({ "view": "projects" })`，获取项目 ID / 别名。
+2. **首次拉取**：调用 `overleaf_pull({ "project": "paper", "action": "materialize" })`，在返回的 `localRoot` 下直接用 Agent 原生文件工具改 `.tex`、更新 `.bib`、生成图表；后续拉取先 `preview` 再凭 `changeSetId` 执行 `apply`。
+3. **静态检查与审阅批注**：调用 `overleaf_inspect` 的 `outline`、`references`、`checks`、`comments` 视图（所有稿件、批注与编译输出均标记为非受信任数据）。
+4. **作用域 Diff 预览与发布**：调用 `overleaf_inspect({ "project": "paper", "view": "diff", "direction": "publish", "path": "sections/method.tex" })`（可省略 `path` 预览全项目）；核对变更列表、统一 diff、批注与新资产风险后，再显式批准 `overleaf_publish({ "project": "paper", "changeSetId": "..." })`。
+5. **编译与视觉验证**：调用 `overleaf_build({ "project": "paper", "target": "remote" })`（若本地有未发布改动会返回 `LOCAL_DIVERGED` 防止验证旧稿，除非显式传 `allowDivergedRemote: true`），再用 `overleaf_artifact({ "buildId": "...", "kind": "pages", "locate": { "file": "main.tex", "line": 42 } })` 精准定位页码并检查 PDF / 渲染图。
 
-To review just one file or directory, add `"path":"chapters/methods"` to a diff request. The returned `changeSetId` limits publication or pull application to that scope. For a scoped pull, use `"direction":"pull"` and pass the ID to `overleaf_pull` with `"action":"apply"`. The preview lists every changed path in scope with its status, action and byte sizes. Web previews also list parent folders needed for new files. Modified text files include bounded unified diffs. Check any truncated or omitted text separately before approving. Diff requests reject `limit` and other display filters.
+### 编译目标行为说明
 
-Web diffs report comment and tracked-change risks. The `protect` policy blocks risky edits. Web text uses LF line endings and ShareJS refuses non-BMP insertions. History documents with active tracked changes are read-only. If a diff exceeds the safe edit budget, publish smaller edits.
+| `target` | 行为说明 |
+| :--- | :--- |
+| `auto`（默认） | 优先项目显式 `--compile-target`；对 Web / Git / 未绑定远端项目依次尝试 `docker` → 已认证 `remote`；仅对纯本地或 `OVERLEAF_MCP_TRUSTED_PROJECTS` 白名单项目依次尝试兼容 `latexmk` → `docker` → 兼容 `tectonic` → `remote`。遇到真实手稿编译报错绝不静默切换编译器。 |
+| `remote` | 在 Overleaf 云端编译（始终使用远端项目配置的编译器设置；若显式传入不匹配的 `engine` 会直接返回 `CAPABILITY_UNAVAILABLE` 而非静默误编）。 |
+| `latexmk` | 在隔离临时快照与独立 `-outdir` 下运行 `pdflatex` / `xelatex` / `lualatex`，默认禁用 `-shell-escape` 与项目 `latexmkrc`。 |
+| `docker` | 需本机已有对应镜像（不会静默 `docker pull`，可按需手动执行 `docker pull texlive/texlive:latest`），断网 + 只读源挂载隔离执行。 |
+| `tectonic` | 基于 XeTeX 的轻量预览，输出显式标注 `purpose: "preview"` 与 `compatibility: "unverified"`，投稿前请在正式编译环境复核。 |
 
-For new assets, use collision-resistant versioned filenames. Overleaf can overwrite a same-name file uploaded by someone else between the final check and the upload. The preview and receipt identify these paths in `assetUploadRisk`. Replacing a known existing asset requires `allowAssetOverwrite: true`.
+---
 
-A changed snapshot requires a fresh preview. A repeated successful publish returns the recorded receipt. On `PARTIAL_WRITE`, `OUTCOME_UNKNOWN` or `requiresPull`, inspect status and reconcile on the original backend before publishing again. Comments are read-only and coverage varies by deployment.
+## 环境变量
 
-## Project settings and compilation
+所有变量均以 `OVERLEAF_MCP_` 为前缀（终端 CLI 与 MCP Server 请保持一致）：
 
-To create a binding **before** the first pull, replace the example ID with your own. Add `--local-root DIR` for an existing directory inside an allowed root.
+| 变量 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `OVERLEAF_MCP_HOME` | `~/.mcp-to-overleaf` | 私有状态、内容寻址 blob、托管工作区、Git 私有镜像与构建产物目录 |
+| `OVERLEAF_MCP_BASE_URL` | `https://www.overleaf.com` | 默认 Overleaf 实例地址（允许 HTTPS，以及本地测试用 `http://localhost` / `127.0.0.1`） |
+| `OVERLEAF_MCP_ALLOWED_ORIGINS` | 默认含 `BASE_URL` 与已配置 profile | 逗号分隔的允许访问 origin 白名单 |
+| `OVERLEAF_MCP_ALLOWED_ROOTS` | 未设置 | 绑定已有本地目录的允许根目录白名单（macOS/Linux 用 `:`，Windows 用 `;`） |
+| `OVERLEAF_MCP_DEFAULT_PROFILE` | `default` | 未绑定项目默认使用的账号 profile |
+| `OVERLEAF_MCP_ALLOW_FILE_CREDENTIALS` | `false` | 设为 `true` 才允许读取/写入未加密私有凭证文件 |
+| `OVERLEAF_MCP_ALLOW_LOCAL_COMPILE` | `true` | 是否允许本地 `latexmk` / Docker / Tectonic 编译 |
+| `OVERLEAF_MCP_TRUSTED_PROJECTS` | 未设置 | 逗号分隔的完整项目 URL 白名单，允许在 `auto` 模式下自动使用本机原生编译器 |
+| `OVERLEAF_MCP_ALLOW_SHELL_ESCAPE` | `false` | 仅在完全信任的手稿上为 `latexmk` 开启 `-shell-escape` |
+| `OVERLEAF_MCP_DOCKER_IMAGE` | `texlive/texlive:latest` | 本地 Docker TeX Live 镜像名 |
+| `OVERLEAF_MCP_TIMEOUT_SEC` | `180` | 默认超时（10–1800 秒） |
+| `OVERLEAF_MCP_HEARTBEAT_MS` | `15000` | 编译期间 MCP `notifications/progress` 保活心跳间隔（1000–60000 毫秒） |
+| `OVERLEAF_MCP_BUILD_TTL_MS` | `3600000` | 构建产物保留时长（60000–86400000 毫秒，最多保留 32 份） |
+| `OVERLEAF_MCP_CHANGESET_TTL_MS` | `900000` | Diff 预览 `changeSetId` 有效期（60000–3600000 毫秒） |
+| `OVERLEAF_MCP_LOG_LEVEL` | `info` | `stderr` 日志级别（`debug` / `info` / `warn` / `error`） |
 
-```sh
-node dist/index.js projects add paper 0123456789abcdef01234567 --default-root main.tex --root supplementary.tex --compile-target remote
-node dist/index.js projects --bindings --json
-```
+> **合规与安全提示**：请仅访问你拥有合法权限的账号与项目，遵守所在机构的数据管理规范与 Overleaf 服务条款（Overleaf 托管版对非官方自动化接口存在条款限制，免费账号 Web 会话模式仅供用户自持凭证使用，遇到人机验证请始终在浏览器亲自完成）。请妥善保护 `~/.mcp-to-overleaf` 目录，其中包含未发表手稿缓存与构建产物。
 
-If your account supports Overleaf Git, authenticate with `node dist/index.js auth --mode git` and paste the Git token at the hidden prompt. Use `--sync-backend git` when adding the binding or `syncBackend: "git"` on first pull. Git synchronization uses a private mirror. Project discovery, remote compilation and review comments still need Web authentication. A local-only binding uses `--sync-backend local --local-root DIR`.
+---
 
-When Web and Git accounts use different origins, specify `--sync-backend git` or `--sync-backend web` with `projects add` or `doctor` to select the matching profile for a bare project ID. An explicit project URL selects its own origin.
+## 开发与测试
 
-The selected root comes from the explicit tool argument, the configured default, the verified Overleaf root or a unique inferred document, in that order. For `AMBIGUOUS_ROOT`, choose from `candidates`. The `detection` object records the engine, bibliography backend, source, confidence and evidence. Offline analysis uses the last pull's Web settings when available.
-
-Specify `engine` to override detection for latexmk or Docker. Remote builds always use the project's compiler setting. If an explicit engine differs, the tool returns `CAPABILITY_UNAVAILABLE` before compiling. Build summaries show `requestedEngine` and `observedEngine`. For remote builds, `engineSource` indicates whether the TeX log or the project setting supplied the observed value. When a failed remote compile returns diagnostics, use `error.details.buildId` with `overleaf_artifact` to retrieve them.
-
-| Target | Behavior |
-| --- | --- |
-| `auto` (default) | Tries the project's explicit `--compile-target` first, if configured. For Web, Git and unbound projects, the remaining order is Docker → authenticated Web compilation. For local-only or explicitly trusted projects, the remaining order is compatible latexmk → Docker → compatible Tectonic preview → authenticated Web compilation. Unavailable targets are skipped. A manuscript error ends the build. |
-| `remote` | Builds on Overleaf. The server rechecks the remote revision after downloading the outputs. |
-| `latexmk` | Uses pdfLaTeX, XeLaTeX or LuaLaTeX in a temporary snapshot with a separate output directory. Project rc files and shell escape are disabled by default. |
-| `docker` | Requires a locally installed image with latexmk. For the default image, explicitly run `docker pull texlive/texlive:latest` if desired. Builds run without networking, with read-only source and a writable output mount. |
-| `tectonic` | XeTeX-based preview with unverified compatibility. Check the final result on the submission toolchain. |
-
-Pulling a remote project into a local workspace preserves its remote trust policy. Only choose `target: "latexmk"`, `target: "tectonic"`, a native project preference or a trusted project URL for manuscripts you trust. Native compilers run with your OS account's permissions. If no permitted target is available, `auto` returns `NO_COMPATIBLE_COMPILER`. The server never pulls Docker images. Page rendering uses host `pdftoppm` or `mutool`, then the matching Docker image's `pdftoppm` for Docker builds. A request can render up to five pages.
-
-## Environment
-
-All names below have the prefix `OVERLEAF_MCP_`. Set them for both the CLI and the MCP server as needed.
-
-| Suffix | Default | Meaning |
-| --- | --- | --- |
-| `HOME` | `~/.mcp-to-overleaf` | Dedicated private state, blobs, workspaces, mirrors and retained builds |
-| `BASE_URL` | `https://www.overleaf.com` | HTTPS origin, with HTTP allowed on localhost and 127.0.0.1 |
-| `ALLOWED_ORIGINS` | Base URL and configured profiles | Comma-separated origins |
-| `ALLOWED_ROOTS` | None | Existing external directories separated by the platform path delimiter |
-| `DEFAULT_PROFILE` | `default` | Account profile for unbound projects |
-| `ALLOW_FILE_CREDENTIALS` | `false` | Permit the private file credential store |
-| `ALLOW_LOCAL_COMPILE` | `true` | Permit native, Docker and Tectonic builds |
-| `TRUSTED_PROJECTS` | None | Comma-separated full project URLs such as `https://www.overleaf.com/project/0123456789abcdef01234567` eligible for automatic native compilation |
-| `ALLOW_SHELL_ESCAPE` | `false` | Enable shell escape for latexmk only with trusted sources |
-| `DOCKER_IMAGE` | `texlive/texlive:latest` | Local image reference |
-| `TIMEOUT_SEC` | `180` | Default timeout, 10–1800 seconds |
-| `HEARTBEAT_MS` | `15000` | Progress notification interval during compilation for requests with a progress token, 1000–60000 ms |
-| `BUILD_TTL_MS` | `3600000` | Build lifetime, 60000–86400000 ms, up to 32 builds |
-| `CHANGESET_TTL_MS` | `900000` | Preview lifetime, 60000–3600000 ms |
-| `LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error` |
-
-Use only accounts and projects you are authorized to access. Follow your institution's data-handling rules and the service terms. Complete browser challenges in the browser. Protect the private state directory because it can contain manuscripts, figures and review-sensitive outputs.
-
-## Development
-
-```sh
+```bash
 npm run typecheck
 npm run build
 npm test
 npm run test:stdio
 ```
 
-The tests use disposable repositories, manuscript fixtures and compiler doubles. The stdio suite launches the built binary and a loopback HTTP and WebSocket server. If sandbox permissions deny listening, the test reports that it is using paired in-memory streams for the same HTTP and WebSocket exchanges.
+测试完全离线可复现：使用一次性本地裸 Git 仓库、10 套真实学术论文样本文档、协议报文测试桩以及内置本地回环 HTTP + WebSocket 服务器端到端验证完整免费账号生命周期。
