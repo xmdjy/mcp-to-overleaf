@@ -6,6 +6,7 @@ import { createSnapshot, scanWorkspace, sha256 } from "../../overleaf/snapshot.j
 import type { SourceEntry, SourceSnapshot, StoredCredential } from "../../overleaf/types.js";
 import { validateProjectRelativePath } from "../../utils/path-guard.js";
 import { withStagedZip } from "../local/workspace.js";
+import { verifyAsset } from "./assets.js";
 import { RealtimeConnection } from "./realtime/connection.js";
 import { sessionHeaders } from "./session.js";
 import type { WebTransport } from "./transport.js";
@@ -13,6 +14,8 @@ import type { WebTransport } from "./transport.js";
 export interface SnapshotOptions {
   policy?: Parameters<typeof createIgnoreMatcher>[0];
   verifyPaths?: string[];
+  verifyIfPresent?: string[];
+  local?: SourceSnapshot;
   verifyRoot?: boolean;
   signal?: AbortSignal;
 }
@@ -22,6 +25,8 @@ export interface WebSnapshot extends SourceSnapshot {
   rootDoc_id?: string;
   root?: string;
   compiler?: string;
+  folderIds: [string, string][];
+  uncompressedBytes: number;
 }
 
 function inconsistent(): never {
@@ -41,7 +46,7 @@ export async function fetchWebSnapshot(
   const key = projectKey({ origin: credential.origin, projectId });
   const connection = await RealtimeConnection.connect(transport, credential, projectId, signal);
   try {
-    const { entities, rootDoc_id, root, compiler } = await connection.joinProject();
+    const { entities, rootDoc_id, root, compiler, folderIds } = await connection.joinProject();
     const response = await transport.request({
       origin: credential.origin, headers: sessionHeaders(credential), method: "GET",
       path: `/project/${projectId}/download/zip`, maxBytes: MAX_ZIP_BYTES, signal,
@@ -52,9 +57,13 @@ export async function fetchWebSnapshot(
     const effective = root ? { ...policy, roots: [...(policy.roots ?? []), root] } : policy;
     const ignore = createIgnoreMatcher(effective);
     const members = new Map(entities.filter(e => !ignore(e.path)).map(e => [e.path, e]));
-    const staged = await withStagedZip(homeDir, response.body, dir => scanWorkspace(homeDir, dir, key, effective));
+    const { staged, uncompressedBytes } = await withStagedZip(homeDir, response.body, async (dir, uncompressedBytes) => ({
+      staged: await scanWorkspace(homeDir, dir, key, effective), uncompressedBytes,
+    }));
     if (members.size !== staged.entries.length) inconsistent();
     const verify = new Set(options.verifyPaths?.map(validateProjectRelativePath));
+    const uncertain = new Set(options.verifyIfPresent?.map(validateProjectRelativePath));
+    const local = new Map(options.local?.entries.map(entry => [entry.path, entry.sha256]));
     if (options.verifyRoot && root && members.has(root)) verify.add(root);
     const entries: SourceEntry[] = [];
     for (const file of staged.entries) {
@@ -62,16 +71,25 @@ export async function fetchWebSnapshot(
       const entity = members.get(file.path);
       if (!entity) inconsistent();
       const entry: SourceEntry = { ...file, ...entity };
-      if (entity.kind === "doc" && verify.delete(file.path)) {
+      // Pin the live version of every prospective OT target, including non-root files.
+      const modified = local.has(file.path) && local.get(file.path) !== file.sha256;
+      if (entity.kind === "doc" && (verify.delete(file.path) || uncertain.has(file.path) || modified)) {
         const doc = await connection.joinDoc(entity.docId);
         if (sha256(doc.text) !== file.sha256) inconsistent();
         entry.docVersion = doc.version;
         entry.otType = doc.otType;
+      } else if (entity.kind === "file" && uncertain.has(file.path)) {
+        // An upload may have reached the server before its reply was lost.
+        // Reconcile only when the live entity and the exported bytes agree.
+        await verifyAsset(transport, credential, projectId, entry, signal);
       }
       entries.push(entry);
     }
     if (verify.size) throw new OverleafMcpError("INVALID_PATH", "Verification requires a managed document path.");
-    return { ...createSnapshot(key, "web", entries), rootDoc_id, root, compiler, historyVersion };
+    return {
+      ...createSnapshot(key, "web", entries), rootDoc_id, root, compiler, historyVersion, uncompressedBytes,
+      folderIds: [...folderIds].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0),
+    };
   } finally {
     connection.close();
   }

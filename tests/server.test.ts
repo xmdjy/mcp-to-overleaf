@@ -14,6 +14,7 @@ import { createMcpOverleafServer } from "../src/server.js";
 import { runCli } from "../src/cli/index.js";
 import * as processRunner from "../src/utils/process-runner.js";
 import { MockWebTransport } from "./fixtures/web.js";
+import { bareRemote, git } from "./fixtures/git.js";
 import { formatErrorResult } from "../src/tools/shared.js";
 
 const projectId = "abcdef0123456789abcdef01";
@@ -77,16 +78,16 @@ describe("MCP discovery", () => {
     await client.close();
   });
 
-  it("exposes the M2 tool annotations and all inspect views before probing", async () => {
+  it("exposes all six tools with publish as the only destructive action", async () => {
     const { tools } = await client.listTools();
     expect(tools.map(t => t.name).sort()).toEqual([
-      "overleaf_artifact", "overleaf_build", "overleaf_inspect", "overleaf_pull", "overleaf_status",
+      "overleaf_artifact", "overleaf_build", "overleaf_inspect", "overleaf_publish", "overleaf_pull", "overleaf_status",
     ]);
     for (const tool of tools)
       expect(tool.annotations).toMatchObject({
-        readOnlyHint: !["overleaf_pull", "overleaf_build"].includes(tool.name),
-        destructiveHint: false,
-        idempotentHint: !["overleaf_pull", "overleaf_build"].includes(tool.name),
+        readOnlyHint: !["overleaf_pull", "overleaf_build", "overleaf_publish"].includes(tool.name),
+        destructiveHint: tool.name === "overleaf_publish",
+        idempotentHint: !["overleaf_pull", "overleaf_build", "overleaf_publish"].includes(tool.name),
         openWorldHint: tool.name !== "overleaf_artifact",
       });
     const schema = tools.find(t => t.name === "overleaf_inspect")!.inputSchema;
@@ -205,6 +206,101 @@ describe("MCP discovery", () => {
   });
 });
 
+it("keeps a Server Pro Git preview on its origin and profile when apply omits both", async () => {
+  const gitOrigin = "https://overleaf.example";
+  const config = loadConfig({
+    OVERLEAF_MCP_HOME: join(home, "private"), OVERLEAF_MCP_ALLOWED_ORIGINS: [origin, gitOrigin].join(","),
+  });
+  const credentials = new MemoryCredentialStore();
+  const web = new MockWebTransport(projectId);
+  const state = new StateStore(config);
+  await credentials.set({ origin: gitOrigin, profile: "lab", mode: "git", token: "SECRET" });
+  await credentials.set({ ...ref, cookie: "overleaf_session2=SECRET" });
+  const server = createMcpOverleafServer({
+    config, state, credentials, webTransport: web, gitRemote: bareRemote(home),
+  });
+  const client = new Client({ name: "vitest", version: "1.0.0" });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await server.connect(a);
+  await client.connect(b);
+  const pull = async (args: Record<string, unknown>) => {
+    const result = await client.callTool({ name: "overleaf_pull", arguments: { project: projectId, ...args } });
+    return CallToolResultSchema.parse(result).structuredContent!;
+  };
+  try {
+    const preview = await pull({ action: "preview", syncBackend: "git", profile: "lab" });
+    expect(preview).toMatchObject({ transport: "git", changeSetId: expect.any(String) });
+    expect(await pull({ action: "apply", changeSetId: preview.changeSetId })).toMatchObject({ backend: "git" });
+    expect(state.listBindings()).toMatchObject([{ origin: gitOrigin, profile: "lab", syncBackend: "git" }]);
+    expect(web.requests).toHaveLength(0);
+  } finally {
+    await client.close();
+  }
+}, 15000);
+
+it("pins Git previews and refreshes to the mirror while keeping Web compile and backend switching independent", async () => {
+  const config = loadConfig({ OVERLEAF_MCP_HOME: join(home, "private") });
+  const credentials = new MemoryCredentialStore();
+  const web = new MockWebTransport(projectId);
+  const files = { "main.tex": "hello", "second.tex": "world", "figures/image.pdf": "%PDF-image" };
+  const remote = bareRemote(home, files);
+  const state = new StateStore(config);
+  await credentials.set({ origin, profile: "default", mode: "git", token: "SECRET" });
+  const server = createMcpOverleafServer({
+    config, state, credentials, webTransport: web, gitRemote: remote, probeTool: async tool => tool === "git",
+  });
+  const client = new Client({ name: "vitest", version: "1.0.0" });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await server.connect(a);
+  await client.connect(b);
+  const call = async (name: string, args: Record<string, unknown>) => {
+    const result = await client.callTool({ name: "overleaf_" + name, arguments: { project: projectId, ...args } });
+    expect(JSON.stringify(result)).not.toContain("SECRET");
+    return CallToolResultSchema.parse(result).structuredContent!;
+  };
+  try {
+    const preview = await call("pull", { action: "preview", syncBackend: "git" });
+    expect(preview).toMatchObject({ transport: "git" });
+    const apply = { action: "apply", changeSetId: preview.changeSetId };
+    expect(await call("pull", { ...apply, syncBackend: "web" })).toMatchObject({ error: { code: "INVALID_ARGS" } });
+    const { localRoot } = await call("pull", apply);
+    const file = join(String(localRoot), "main.tex");
+    writeFileSync(file, "Git manuscript");
+    expect(await call("status", { refresh: true })).toMatchObject({
+      auth: { git: "configured", web: "unconfigured" }, sync: { outgoing: 1, incoming: 0 },
+    });
+    expect(await call("inspect", { view: "tree" })).toMatchObject({
+      entries: expect.arrayContaining([expect.objectContaining({ path: "main.tex" })]),
+    });
+    const { changeSetId } = await call("inspect", { view: "diff" });
+    expect(web.requests).toHaveLength(0);
+    await credentials.set({ ...ref, profile: "default", cookie: "overleaf_session2=SECRET" });
+    const published = await call("publish", { changeSetId, commitMessage: "Revise" });
+    expect(published).toMatchObject({ transport: "git", status: "verified" });
+    expect(git(remote, "show", "HEAD:main.tex")).toBe("Git manuscript");
+    expect(await call("publish", { changeSetId })).toEqual(published);
+    expect(git(remote, "rev-list", "--count", "HEAD")).toBe("2");
+    expect(web.requests).toHaveLength(0);
+    web.main = "Git manuscript";
+    expect(await call("build", { target: "remote" })).toMatchObject({ status: "success" });
+    expect(state.listBindings()[0].syncBackend).toBe("git");
+    writeFileSync(file, "next edit");
+    const old = await call("inspect", { view: "diff" });
+    const switching = await call("pull", { action: "preview", syncBackend: "web" });
+    expect(switching).toMatchObject({ conflicts: [{ path: "main.tex", status: "first_association_conflict" }] });
+    expect(state.listBindings()[0].syncBackend).toBe("git");
+    writeFileSync(file, web.main);
+    const clean = await call("pull", { action: "preview", syncBackend: "web" });
+    expect(await call("pull", { action: "apply", changeSetId: clean.changeSetId })).toMatchObject({ backend: "web" });
+    expect(state.listBindings()[0].syncBackend).toBe("web");
+    expect(await call("publish", { changeSetId: old.changeSetId })).toMatchObject({ error: { code: "CHANGESET_EXPIRED" } });
+    expect(await call("publish", { changeSetId })).toEqual(published);
+    expect(web.otRequests).toEqual([]);
+  } finally {
+    await client.close();
+  }
+}, 30000);
+
 it("sanitizes both error channels including nested details", () => {
   const result = formatErrorResult(
     new OverleafMcpError("PARTIAL_WRITE", "Cookie: foo=SECRET", {
@@ -311,7 +407,7 @@ it("closes injected resources once even without a connected client", async () =>
   expect(state.close).toHaveBeenCalledTimes(1);
 });
 
-describe("M2 manuscript workflow over MCP", () => {
+describe("manuscript workflow over MCP", () => {
   let web: MockWebTransport;
   let state: StateStore;
   let client: Client;
@@ -345,6 +441,133 @@ describe("M2 manuscript workflow over MCP", () => {
     return structuredContent!;
   }
   const pull = (action: string, args = {}) => call("pull", { action, ...args });
+
+  it("checks live Web review metadata for protected documents before modifying any files", async () => {
+    const { localRoot, alias } = await pull("materialize");
+    state.saveBinding({ ...state.getBinding(String(alias))!, reviewPolicy: "protect" });
+    writeFileSync(join(String(localRoot), "new.tex"), "chapter");
+    writeFileSync(join(String(localRoot), "main.tex"), "replacing a commented passage");
+    const { changeSetId, reviewMetadata } = await call("inspect", { view: "diff" });
+    expect(reviewMetadata).toMatchObject({ policy: "protect", atRisk: true });
+    expect(await call("publish", { changeSetId })).toMatchObject({ error: { code: "REVIEW_METADATA_AT_RISK" } });
+    expect(web.otRequests).toEqual([]);
+    expect(web.requests.filter(r => r.method === "POST")).toEqual([]);
+  });
+
+  it("publishes the exact Web preview once and returns the durable result on replay", async () => {
+    const { localRoot, alias } = await pull("materialize");
+    const file = join(String(localRoot), "main.tex");
+    writeFileSync(file, "edited manuscript");
+    const { changeSetId } = await call("inspect", { view: "diff" });
+    const publish = () => call("publish", { project: alias, changeSetId });
+    const release = state.acquireProjectLock({ origin, projectId });
+    try {
+      expect(await publish()).toMatchObject({ error: { code: "PROJECT_BUSY" } });
+    } finally {
+      release();
+    }
+    writeFileSync(file, "later changes");
+    expect(await publish()).toMatchObject({ error: { code: "STALE_BASE" } });
+    expect(web.main).toBe("hello");
+    writeFileSync(file, "edited manuscript");
+    const result = await publish();
+    expect(result).toMatchObject({
+      transport: "web-ot", changeSetId, status: "verified", publicationId: expect.any(String),
+      operations: [{ path: "main.tex", status: "verified", kind: "update_doc" }],
+    });
+    expect(web.main).toBe("edited manuscript");
+    expect(web.otRequests).toEqual(["d1"]);
+    const requests = web.requests.length;
+    expect(await publish()).toEqual(result);
+    expect(web.requests.length).toBe(requests);
+    expect(await call("status", {})).toMatchObject({ sync: { localDiverged: false } });
+    expect(readFileSync(join(home, "private", "state.sqlite")).includes("edited manuscript")).toBe(false);
+  });
+
+  it("rejects expired previews, pull previews, and another project's change set without sending", async () => {
+    const { localRoot } = await pull("materialize");
+    writeFileSync(join(String(localRoot), "main.tex"), "draft");
+    const { changeSetId, expiresAt } = await call("inspect", { view: "diff" });
+    const wrong = await pull("preview");
+    expect(await call("publish", { changeSetId: wrong.changeSetId })).toMatchObject({ error: { code: "INVALID_ARGS" } });
+    expect(await call("publish", { project: "b".repeat(24), changeSetId })).toMatchObject({ error: { code: "INVALID_ARGS" } });
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Number(expiresAt));
+    try {
+      expect(await call("publish", { changeSetId })).toMatchObject({ error: { code: "CHANGESET_EXPIRED" } });
+    } finally {
+      clock.mockRestore();
+    }
+    expect(state.getChangeSet(String(changeSetId))?.consumedAt).toBeUndefined();
+    expect(web.main).toBe("hello");
+  });
+
+  it("blocks publication after interruption until a fresh pull reconciles the remote state", async () => {
+    const { localRoot } = await pull("materialize");
+    writeFileSync(join(String(localRoot), "main.tex"), "new manuscript");
+    const { changeSetId } = await call("inspect", { view: "diff" });
+    const oldPull = await pull("preview");
+    const { publicationId } = state.createPublication(String(changeSetId), [{ path: "main.tex", kind: "update_doc" }]);
+    state.updatePublicationOp(publicationId, 0, "in_flight");
+    expect(await call("publish", { changeSetId })).toMatchObject({
+      error: { code: "OUTCOME_UNKNOWN", retryable: false, details: { publicationId, operations: [{ status: "in_flight" }] } },
+    });
+    const pending = await call("inspect", { view: "diff" });
+    expect(await call("publish", { changeSetId: pending.changeSetId })).toMatchObject({
+      error: { code: "OUTCOME_UNKNOWN", retryable: false },
+    });
+    expect(await pull("apply", { changeSetId: oldPull.changeSetId })).toMatchObject({ error: { code: "STALE_BASE" } });
+    const recovery = await pull("preview");
+    expect(await pull("apply", { changeSetId: recovery.changeSetId })).toMatchObject({ conflicts: [] });
+    expect(state.getPublication(publicationId)?.status).toBe("in_flight");
+    expect(state.listUnfinishedPublications(origin + "/project/" + projectId)).toEqual([]);
+    const next = await call("inspect", { view: "diff" });
+    expect(await call("publish", { changeSetId: next.changeSetId })).toMatchObject({ status: "verified" });
+    expect(web.otRequests).toEqual(["d1"]);
+  });
+
+  it("cannot clear an uncertain Web write by switching transport or excluding its path", async () => {
+    const { localRoot, alias } = await pull("materialize");
+    writeFileSync(join(String(localRoot), "second.tex"), "work in progress");
+    const diff = await call("inspect", { view: "diff" });
+    const { publicationId } = state.createPublication(String(diff.changeSetId), [{ kind: "update_doc", path: "second.tex" }]);
+    state.updatePublicationOp(publicationId, 0, "in_flight");
+    state.updatePublicationOp(publicationId, 0, "unknown", "OUTCOME_UNKNOWN");
+    expect(await pull("preview", { syncBackend: "git" })).toMatchObject({
+      error: { code: "OUTCOME_UNKNOWN", retryable: false },
+    });
+    const binding = state.getBinding(String(alias))!;
+    state.saveBinding({ ...binding, exclude: ["second.tex"] });
+    expect(await pull("materialize")).toMatchObject({ error: { code: "POLICY_DENIED" } });
+    expect(state.recoveryOperations(origin + "/project/" + projectId)).toMatchObject([{ publicationId }]);
+    state.saveBinding(binding);
+    web.second = "work in progress";
+    const recovery = await pull("preview");
+    expect(await pull("apply", { changeSetId: recovery.changeSetId })).toMatchObject({ reconciled: [publicationId] });
+    expect(state.getBaseline(origin + "/project/" + projectId, "second.tex")?.docVersion).toBe(12);
+  });
+
+  it("requires reconciliation after concurrent edits, including after a pull with outstanding conflicts", async () => {
+    const { localRoot } = await pull("materialize");
+    const main = join(String(localRoot), "main.tex");
+    writeFileSync(main, "hello edited");
+    web.concurrentPrefix = "collaborator\n";
+    const diff = await call("inspect", { view: "diff" });
+    expect(await call("publish", { changeSetId: diff.changeSetId })).toMatchObject({
+      status: "verified_with_concurrent_changes", requiresPull: true,
+    });
+    const conflict = await pull("preview");
+    expect(await pull("apply", { changeSetId: conflict.changeSetId })).toMatchObject({
+      conflicts: [{ path: "main.tex" }], reconciled: [],
+    });
+    expect(await call("status", {})).toMatchObject({ sync: { requiresPull: true } });
+    const fresh = await call("inspect", { view: "diff" });
+    expect(await call("publish", { changeSetId: fresh.changeSetId })).toMatchObject({ error: { code: "SYNC_CONFLICT" } });
+    writeFileSync(main, "collaborator\nhello edited");
+    const resolved = await pull("preview");
+    expect(await pull("apply", { changeSetId: resolved.changeSetId })).toMatchObject({ reconciled: [expect.any(String)] });
+    expect(state.recoveryOperations(origin + "/project/" + projectId)).toHaveLength(0);
+    expect(web.otRequests).toEqual(["d1"]);
+  });
 
   it("binds by canonical ID, reads local source and returns read-only comment data", async () => {
     const result = await pull("materialize");

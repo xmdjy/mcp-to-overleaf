@@ -1,15 +1,54 @@
-import type { Config } from "../../config.js";
+import { MAX_OT_DOC_BYTES, MAX_ZIP_ENTRIES, MAX_ZIP_UNCOMPRESSED_BYTES, type Config } from "../../config.js";
 import { OverleafMcpError } from "../../overleaf/errors.js";
 import type { SourceLocation } from "../../latex/synctex.js";
-import type { RemoteBuildContext, StoredCredential } from "../../overleaf/types.js";
+import { assertRemoteOperationAllowed, checkReviewPolicy } from "../../overleaf/policy.js";
+import { projectKey } from "../../overleaf/project-resolver.js";
+import { publicationError, type PublishInput } from "../../overleaf/publication.js";
+import { readBlob, storeBlob } from "../../overleaf/snapshot.js";
+import type { RemoteBuildContext, SourceEntry, StoredCredential } from "../../overleaf/types.js";
+import { assertNoCaseCollisions } from "../../utils/path-guard.js";
+import { checkEntityWrite, EntityWriter, parentPath, verifyAsset, type EntityWrite } from "./assets.js";
 import { listComments, type CommentOptions } from "./comments.js";
 import { compileRemote, syncCode, type RemoteCompileOptions } from "./compile.js";
 import { listProjects } from "./projects.js";
+import { RealtimeConnection } from "./realtime/connection.js";
+import { applyDocument, preflightDocument } from "./realtime/documents.js";
+import { buildOtOperation } from "./realtime/ot.js";
 import { verifyWebSession } from "./session.js";
-import { fetchWebSnapshot, type SnapshotOptions } from "./snapshot.js";
+import { fetchWebSnapshot, type SnapshotOptions, type WebSnapshot } from "./snapshot.js";
 import type { WebTransport } from "./transport.js";
 
-/** One authenticated origin/profile. Socket lifetimes are scoped to each read. */
+type WebPublish = PublishInput<WebSnapshot>;
+type DocumentEdit = { kind: "update_doc"; path: string; text: string; sha256: string };
+type Operation = EntityWrite | DocumentEdit;
+type Verified = { status: "verified" | "verified_with_concurrent_changes"; entry?: SourceEntry };
+
+function decodeText(bytes: Buffer) {
+  if (bytes.length > MAX_OT_DOC_BYTES) {
+    throw new OverleafMcpError("OUTPUT_LIMIT_EXCEEDED", "Document exceeds the OT byte limit.");
+  }
+  try {
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch {
+    throw new OverleafMcpError("UNSUPPORTED_OT_FORMAT", "Editable documents require valid UTF-8.");
+  }
+}
+
+function stale(): never {
+  throw new OverleafMcpError("STALE_BASE", "Web entity changed since the last reconciliation.");
+}
+
+function comparePath(a: string, b: string) {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function hasReviewMetadata(ranges: unknown) {
+  if (!ranges || typeof ranges !== "object") return false;
+  const { comments, changes } = ranges as { comments?: unknown; changes?: unknown };
+  return [comments, changes].some(value => Array.isArray(value) && value.length > 0);
+}
+
+/** One authenticated origin/profile. Socket lifetimes are scoped to each request. */
 export class WebBackend {
   constructor(
     private readonly transport: WebTransport,
@@ -43,6 +82,143 @@ export class WebBackend {
   snapshot(projectId: string, options: SnapshotOptions = {}) {
     return this.bounded(options.signal, signal =>
       fetchWebSnapshot(this.transport, this.credential, this.config.homeDir, projectId, { ...options, signal }));
+  }
+
+  private async preflight({ binding, remote, changes, allowAssetOverwrite }: WebPublish, signal: AbortSignal) {
+    const connection = await RealtimeConnection.connect(this.transport, this.credential, binding.projectId, signal);
+    try {
+      const tree = await connection.joinProject();
+      if (tree.rootDoc_id !== remote.rootDoc_id || tree.folderIds.size !== remote.folderIds.length ||
+          remote.folderIds.some(([path, id]) => tree.folderIds.get(path) !== id)) stale();
+      const expected = new Map<string, SourceEntry>();
+      const folders = new Map(remote.folderIds);
+      const missing = new Set<string>();
+      const additions: string[] = [];
+      let candidateBytes = remote.uncompressedBytes;
+      const assets: EntityWrite[] = [];
+      const documents: { priority: number; edit: DocumentEdit }[] = [];
+      for (const change of changes) {
+        if (change.status !== "outgoing") continue;
+        const { path, base, local, remote: previous } = change;
+        if (!local) {
+          assertRemoteOperationAllowed("delete");
+          continue;
+        }
+        if (previous?.sha256 !== base?.sha256 || previous?.kind !== base?.kind ||
+            previous?.docId !== base?.docId || previous?.fileId !== base?.fileId) stale();
+        // A Web entity's kind is authoritative, even for unexpected filename extensions.
+        const bytes = await readBlob(this.config.homeDir, local.sha256);
+        if (!previous) additions.push(path);
+        candidateBytes += bytes.length - (previous?.size ?? 0);
+        if ((previous ?? local).kind === "file") {
+          const upload = { kind: "upload_asset", path, previous, bytes } as const;
+          checkEntityWrite(upload, tree, allowAssetOverwrite);
+          if (previous) await verifyAsset(this.transport, this.credential, binding.projectId, previous, signal);
+          assets.push(upload);
+        } else {
+          const text = decodeText(bytes);
+          if (previous) {
+            const doc = await preflightDocument(connection, tree, previous, text);
+            checkReviewPolicy(binding.reviewPolicy, hasReviewMetadata(doc.ranges));
+            expected.set(path, { ...previous, docVersion: doc.version, otType: doc.otType });
+          } else {
+            checkEntityWrite({ kind: "create_doc", path }, tree);
+            // The server chooses the actual OT format on creation. Validate the text
+            // now and build the final operation against the verified empty document.
+            buildOtOperation("", text);
+          }
+          // Complete new documents before editing existing ones. Within each
+          // group, write references last. The active root always comes last.
+          const root = path === binding.defaultRoot || binding.roots.includes(path);
+          const references = /\\(?:input|include|subfile|includegraphics|bibliography|addbibresource)\b/.test(text);
+          const priority = path === tree.root ? 5 : root ? 4 : (previous ? 2 : 0) + Number(references);
+          documents.push({ priority, edit: { kind: "update_doc", path, text, sha256: local.sha256 } });
+        }
+        if (!previous || previous.kind === "file") {
+          let parent = parentPath(path);
+          while (parent && !tree.folders.includes(parent)) {
+            missing.add(parent);
+            parent = parentPath(parent);
+          }
+          if (folders.get(parent) !== tree.folderIds.get(parent) || (parent && !folders.has(parent))) stale();
+        }
+      }
+      if (candidateBytes > MAX_ZIP_UNCOMPRESSED_BYTES ||
+          additions.length + missing.size + tree.folders.length + tree.entities.length > MAX_ZIP_ENTRIES) {
+        throw new OverleafMcpError("OUTPUT_LIMIT_EXCEEDED", "Publication exceeds the project size limit.");
+      }
+      const operations: Operation[] = [];
+      // Lexicographic order places every parent before its children.
+      for (const path of [...missing].sort()) {
+        const folder = { kind: "create_folder", path } as const;
+        checkEntityWrite(folder, tree);
+        operations.push(folder);
+      }
+      assertNoCaseCollisions([...tree.folders, ...tree.entities.map(e => e.path), ...missing, ...additions]);
+      operations.push(...assets.sort((a, b) => comparePath(a.path, b.path)));
+      documents.sort((a, b) => a.priority - b.priority || comparePath(a.edit.path, b.edit.path));
+      for (const { edit } of documents) {
+        if (!expected.has(edit.path)) {
+          operations.push({ kind: "create_doc", path: edit.path });
+          if (!edit.text) continue;
+        }
+        operations.push(edit);
+      }
+      if (operations.some(op => op.kind === "create_doc")) await storeBlob(this.config.homeDir, Buffer.alloc(0));
+      const csrf = operations.some(op => op.kind !== "update_doc") ? (await this.session(signal)).csrfToken : undefined;
+      return { operations, expected, folders, csrf };
+    } finally {
+      connection.close();
+    }
+  }
+
+  async publish(input: WebPublish): Promise<void> {
+    const { binding, state, remote, changeSetId } = input;
+    const key = projectKey(binding);
+    if (binding.syncBackend !== "web" || remote.projectKey !== key || binding.origin !== this.credential.origin ||
+        binding.profile !== this.credential.profile) stale();
+    if (state.recoveryOperations(key).length) {
+      throw new OverleafMcpError("OUTCOME_UNKNOWN", "Reconcile the previous publication before writing.");
+    }
+    const { operations, expected, folders, csrf } = await this.bounded(input.signal, signal => this.preflight(input, signal));
+    const timeout = AbortSignal.timeout(this.config.timeoutSec * 1000);
+    const signal = AbortSignal.any([input.signal, timeout]);
+    const writer = new EntityWriter(this.transport, this.credential, binding.projectId, csrf ?? "", folders,
+      signal, input.allowAssetOverwrite);
+    const execute = async (op: Operation): Promise<Verified> => {
+      signal.throwIfAborted();
+      if (op.kind !== "update_doc") {
+        const entry = await writer.execute(op);
+        // A create is independently recoverable even if its subsequent OT populate fails.
+        if (entry?.kind === "doc") expected.set(op.path, entry);
+        return { status: "verified", entry };
+      }
+      const before = expected.get(op.path);
+      if (!before) stale();
+      const { status, doc } = await applyDocument(this.transport, this.credential, binding.projectId, before, op.text, signal);
+      if (status === "verified_with_concurrent_changes") return { status };
+      return { status, entry: { path: op.path, kind: "doc", sha256: op.sha256,
+        docId: doc.docId, docVersion: doc.version, otType: doc.otType } };
+    };
+
+    const { publicationId } = state.createPublication(changeSetId, operations.map(({ path, kind }) => ({ path, kind })));
+    try {
+      for (const [index, op] of operations.entries()) {
+        state.updatePublicationOp(publicationId, index, "in_flight");
+        const result = await execute(op).catch(cause => {
+          const code = cause instanceof OverleafMcpError ? cause.code
+            : timeout.aborted ? "TIMEOUT" : signal.aborted ? "CANCELLED" : "OUTCOME_UNKNOWN";
+          const status = code === "OUTCOME_UNKNOWN" ? "unknown" : "failed";
+          state.updatePublicationOp(publicationId, index, status, code);
+          throw cause;
+        });
+        // Keep this outside the network failure handler. A failed SQLite transaction
+        // must leave the original in-flight intent intact for recovery.
+        state.updatePublicationOp(publicationId, index, result.status, undefined, result.entry);
+      }
+    } catch {
+      throw publicationError(state, publicationId);
+    }
   }
 
   comments(projectId: string, options: CommentOptions = {}) {

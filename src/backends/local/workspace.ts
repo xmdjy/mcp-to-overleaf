@@ -33,15 +33,19 @@ export async function ensureWorkspace(homeDir: string, workspaceId: string): Pro
 }
 
 /** Extract into a fresh private directory only. A ZIP never writes directly to a manuscript workspace. */
-export async function withStagedZip<T>(homeDir: string, zip: Buffer, run: (root: string) => Promise<T>): Promise<T> {
+export async function withStagedZip<T>(
+  homeDir: string, zip: Buffer, run: (root: string, uncompressedBytes: number) => Promise<T>,
+): Promise<T> {
   const files = extractZip(zip);
   ensurePrivateHome(homeDir);
   const staging = await mkdtemp(join(homeDir, "staging-"));
   try {
+    let total = 0;
     for (const [path, bytes] of files) {
+      total += bytes.length;
       await writeFile(workspaceFile(staging, path, true), bytes, { flag: "wx", mode: 0o600 });
     }
-    return await run(staging);
+    return await run(staging, total);
   } finally {
     await rm(staging, { recursive: true, force: true });
   }

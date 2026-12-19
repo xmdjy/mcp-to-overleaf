@@ -16,6 +16,12 @@ export interface Change {
   remote?: SourceEntry;
 }
 
+/** Matching bytes do not authorize editing a replacement Web entity at the same path. */
+export function replacedEntity({ base, remote }: Pick<Change, "base" | "remote">): boolean {
+  return !!(base && remote && (base.docId || base.fileId) &&
+    (base.kind !== remote.kind || base.docId !== remote.docId || base.fileId !== remote.fileId));
+}
+
 export function reconcile(
   baselines: SourceEntry[],
   local: SourceSnapshot,
@@ -37,7 +43,7 @@ export function reconcile(
     if (local?.sha256 === remote?.sha256) status = "converged";
     else if (!associated && locals.size > 0) status = "first_association_conflict";
     else if (local?.sha256 === base?.sha256) status = "incoming";
-    else if (remote?.sha256 === base?.sha256) status = "outgoing";
+    else if (remote?.sha256 === base?.sha256 && !replacedEntity({ base, remote })) status = "outgoing";
     else status = "conflict";
     return { path, status, base, local, remote };
   });

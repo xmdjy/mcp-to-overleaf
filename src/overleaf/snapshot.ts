@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { constants, lstatSync, mkdirSync } from "node:fs";
 import { open, opendir, rename, unlink, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { join, posix } from "node:path";
 import { MAX_ASSET_BYTES, MAX_ZIP_ENTRIES, MAX_ZIP_UNCOMPRESSED_BYTES } from "../config.js";
 import { assertNoCaseCollisions, validateProjectRelativePath } from "../utils/path-guard.js";
 import { OverleafMcpError } from "./errors.js";
@@ -106,6 +106,21 @@ export function createSnapshot(projectKey: string, backend: SourceBackend, entri
   return { projectKey, backend, snapshotId, manifestHash, entries: sorted, createdAt: Date.now() };
 }
 
+// For new files, include the editor's text_file_defaults as well as the
+// existing workspace text formats. An existing Web entity declares its own kind.
+const editableExtensions = new Set([
+  "tex", "latex", "ltx", "rtex", "rnw", "bib", "bibtex", "cls", "sty", "bst", "bbx", "cbx", "lbx",
+  "dtx", "ins", "def", "cfg", "tikz", "mtx", "asy", "lco", "ist", "clo", "ldf", "inc", "xmpdata",
+  "txt", "md", "rmd", "qmd", "csv", "tsv", "xml", "json", "yaml", "yml", "py", "r", "lua", "m",
+  "gv", "mf", "lhs", "lean", "lean4", "hs", "mk",
+]);
+const editableNames = new Set(["latexmkrc", ".latexmkrc", "makefile", "gnumakefile"]);
+
+export function classifySource(path: string): SourceEntry["kind"] {
+  const name = posix.basename(path).toLowerCase();
+  return editableNames.has(name) || editableExtensions.has(posix.extname(name).slice(1)) ? "doc" : "file";
+}
+
 export async function scanWorkspace(
   homeDir: string,
   root: string,
@@ -130,9 +145,7 @@ export async function scanWorkspace(
         }
         const bytes = await readRegularFile(workspaceFile(root, path), Math.min(MAX_ASSET_BYTES, remainingBytes));
         remainingBytes -= bytes.length;
-        const kind = /\.(?:tex|bib|cls|sty|bst|bbx|cbx|ltx|dtx|ins|def|cfg|txt|md|csv|tsv|xml|json|yaml|yml|py|r|lua)$/i.test(path)
-          ? "doc"
-          : "file";
+        const kind = classifySource(path);
         const hash = storeBlobs ? await storeBlob(homeDir, bytes) : sha256(bytes);
         entries.push({ path, kind, sha256: hash, size: bytes.length });
       }

@@ -2,6 +2,7 @@ import type { RequestHandlerExtra } from "@modelcontextprotocol/sdk/shared/proto
 import type { CallToolResult, ServerNotification, ServerRequest } from "@modelcontextprotocol/sdk/types.js";
 import type { Config } from "../config.js";
 import type { StateStore } from "../overleaf/state-store.js";
+import type { PublicationStore } from "../overleaf/publication.js";
 import type { CredentialStore } from "../overleaf/credentials.js";
 import type { WebTransport } from "../backends/web/transport.js";
 import type { Capabilities } from "../overleaf/capabilities.js";
@@ -10,12 +11,13 @@ import { redact, redactMetadata } from "../utils/redact.js";
 
 export interface ToolRuntimeDeps {
   config: Config;
-  state: Pick<StateStore,
+  state: PublicationStore & Pick<StateStore,
     | "listBindings" | "close" | "getBinding" | "saveBinding" | "listBaselines" | "recordPull"
-    | "getWorkspaceSync" | "assertWorkspaceAvailable" | "acquireProjectLock" | "createChangeSet" | "getChangeSet" | "consumeChangeSet"
+    | "getWorkspaceSync" | "assertWorkspaceAvailable" | "acquireProjectLock" | "createChangeSet" | "consumeChangeSet"
     | "getBuild" | "saveBuild" | "latestBuild" | "pruneBuilds"
   >;
   credentials: CredentialStore;
+  gitRemote?: string;
   webTransport: WebTransport;
   capabilities: Pick<Capabilities, "status" | "close"> & Partial<Pick<Capabilities, "localStatus">>;
 }

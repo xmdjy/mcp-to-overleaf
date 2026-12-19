@@ -7,6 +7,7 @@ import { StateStore } from "./overleaf/state-store.js";
 import { registerArtifact } from "./tools/artifact.js";
 import { registerBuild } from "./tools/build.js";
 import { registerPull } from "./tools/pull.js";
+import { registerPublish } from "./tools/publish.js";
 import { registerInspect } from "./tools/inspect.js";
 import type { ToolRuntimeDeps } from "./tools/shared.js";
 import { registerStatus } from "./tools/status.js";
@@ -21,7 +22,7 @@ export function createMcpOverleafServer(overrides: ServerOverrides = {}): McpSer
   const capabilities =
     overrides.capabilities ?? new Capabilities(config, credentials, webTransport, overrides.probeTool);
   const state = overrides.state ?? new StateStore(config);
-  const deps = { config, credentials, webTransport, capabilities, state };
+  const deps = { config, credentials, webTransport, capabilities, state, gitRemote: overrides.gitRemote };
   let closed = false;
   function dispose() {
     if (closed) return;
@@ -53,6 +54,7 @@ export function createMcpOverleafServer(overrides: ServerOverrides = {}): McpSer
     registerStatus(server, deps);
     registerInspect(server, deps);
     registerPull(server, deps);
+    registerPublish(server, deps);
     registerBuild(server, deps);
     registerArtifact(server, deps);
     return server;

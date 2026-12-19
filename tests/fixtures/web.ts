@@ -4,7 +4,7 @@ import type WebSocket from "ws";
 import type { WebRequest, WebResponse, WebTransport } from "../../src/backends/web/transport.js";
 
 // Small stored ZIP with real file headers, central directory and CRCs.
-function zip(files: Record<string, string>) {
+function zip(files: Record<string, string | Buffer>) {
   const data: Buffer[] = [], directory: Buffer[] = [];
   let offset = 0;
   for (const [path, content] of Object.entries(files)) {
@@ -32,6 +32,9 @@ function zip(files: Record<string, string>) {
   return Buffer.concat([...data, central, end]);
 }
 
+type Node = { name: string; _id: string };
+type Folder = Node & { folders: Folder[]; docs: Node[]; fileRefs: Node[] };
+
 export class MockWebTransport implements WebTransport {
   constructor(readonly projectId = "a".repeat(24)) {}
 
@@ -40,6 +43,16 @@ export class MockWebTransport implements WebTransport {
   liveMain?: string;
   modern = false;
   historyOt = false;
+  otType = "sharejs-text-ot";
+  otRequests: string[] = [];
+  otFailure?: "error" | "disconnect";
+  failDoc?: string;
+  concurrentPrefix = "";
+  onWrite?: () => void;
+  versions = new Map<string, number>();
+  assets = new Map([["figures/image.pdf", Buffer.from("%PDF-image")]]);
+  private created = new Map<string, { path: string; text: string }>();
+  private nextId = 2;
   omitDocAck = false;
   staleAnchor = false;
   autoJoin = true;
@@ -64,10 +77,24 @@ export class MockWebTransport implements WebTransport {
     rootDoc_id: "d1",
     compiler: "pdflatex",
     rootFolder: [{
+      _id: "root", name: "", fileRefs: [],
       docs: [{ _id: "d1", name: "main.tex" }, { _id: "d2", name: "second.tex" }],
-      folders: [{ name: "figures", fileRefs: [{ _id: "f1", name: "image.pdf" }] }],
-    }],
+      folders: [{ _id: "fig", name: "figures", docs: [], folders: [], fileRefs: [{ _id: "f1", name: "image.pdf" }] }],
+    } as Folder],
   };
+
+  private folders(): Map<string, { prefix: string; folder: Folder }> {
+    const result = new Map([["root", { prefix: "", folder: this.project.rootFolder[0] }]]);
+    for (const { prefix, folder } of result.values()) {
+      for (const sub of folder.folders) result.set(sub._id, { prefix: prefix + sub.name + "/", folder: sub });
+    }
+    return result;
+  }
+
+  private docText(docId: string) {
+    if (docId === this.project.rootDoc_id) return this.liveMain ?? this.main;
+    return this.created.get(docId)?.text ?? this.second;
+  }
 
   async request(request: WebRequest): Promise<WebResponse> {
     this.requests.push(request);
@@ -81,9 +108,44 @@ export class MockWebTransport implements WebTransport {
     if (path === "/socket.io/1/") return this.modern ? reply("", 404) : reply("testsid:60:60:websocket,xhr-polling");
     if (path.endsWith("/download/zip")) {
       return reply(zip({
-        "main.tex": this.main, "second.tex": this.second, "figures/image.pdf": "%PDF-image",
+        [this.project.rootFolder[0].docs[0].name]: this.main, "second.tex": this.second, ...Object.fromEntries(this.assets),
+        ...Object.fromEntries([...this.created.values()].map(doc => [doc.path, doc.text])),
         "main.pdf": "generated", "main.log": "generated",
       }), 200, { "X-History-Version": "178" });
+    }
+    if (path.includes("/file/")) {
+      const id = path.split("/").at(-1);
+      for (const { folder, prefix } of this.folders().values()) {
+        const file = folder.fileRefs.find(e => e._id === id);
+        if (file) return reply(this.assets.get(prefix + file.name));
+      }
+      return reply("", 404);
+    }
+    if (request.method === "POST" && /\/(upload|folder|doc)$/.test(path)) {
+      this.onWrite?.();
+      if (request.headers?.["X-CSRF-Token"] !== "proof") return reply("", 403);
+      if (path.endsWith("/upload")) {
+        const id = new URL(request.path, request.origin).searchParams.get("folder_id") ?? "root";
+        const parent = this.folders().get(id);
+        const form = request.body as FormData;
+        const name = form.get("name"), file = form.get("qqfile");
+        if (!parent || typeof name !== "string" || !(file instanceof Blob)) return reply("", 400);
+        const _id = "f" + this.nextId++;
+        const old = parent.folder.fileRefs.find(e => e.name === name);
+        if (old) old._id = _id;
+        else parent.folder.fileRefs.push({ name, _id });
+        this.assets.set(parent.prefix + name, Buffer.from(await file.arrayBuffer()));
+        return reply({ success: true, entity_type: "file", entity_id: _id });
+      }
+      const { name, parent_folder_id } = JSON.parse(String(request.body));
+      const parent = this.folders().get(parent_folder_id ?? "root");
+      if (!parent) return reply("", 400);
+      const entity = { name, _id: "new" + this.nextId++ };
+      if (path.endsWith("/doc")) {
+        parent.folder.docs.push(entity);
+        this.created.set(entity._id, { path: parent.prefix + name, text: "" });
+      } else parent.folder.folders.push({ ...entity, folders: [], fileRefs: [], docs: [] });
+      return reply(entity);
     }
     if (path.endsWith("/threads")) return reply(this.threads, this.commentsStatus);
     if (path.endsWith("/compile")) {
@@ -112,25 +174,48 @@ export class MockWebTransport implements WebTransport {
         if (s === "2::" || s === "3probe") return;
         const [, id, body] = /^(?:5:|42)(\d+)(?:\+::)?(.+)$/.exec(s)!;
         const data = JSON.parse(body);
-        const [event, docId] = this.modern ? data : [data.name, ...data.args];
+        const [event, docId, update] = this.modern ? data : [data.name, ...data.args];
+        const version = this.versions.get(docId) ?? (this.historyOt ? 18 : 12);
         const ack = (...args: unknown[]) => queueMicrotask(() =>
           frame((this.modern ? "43" + id : "6:::" + id + "+") + JSON.stringify([null, ...args])));
         if (event === "joinProject") {
           if (!this.autoJoin) ack(this.project);
         } else if (event === "joinDoc") {
           this.joins.push(docId);
-          const text = docId === "d1" ? this.liveMain ?? this.main : this.second;
+          const text = this.docText(docId);
           if (this.omitDocAck) return;
           if (this.historyOt) {
             const pos = text.lastIndexOf("\n") + 1;
             const ranges = [{ pos, length: text.length - pos }];
             const content = { content: text, comments: [{ id: docId === "d1" ? "first" : "last", ranges }] };
-            ack(content, 18, [], null, "history-ot");
+            ack(content, version, [], null, "history-ot");
             return;
           }
           const lines = Buffer.from(text).toString("latin1").split("\n");
           const op = { t: docId === "d1" ? "first" : "last", p: 0, c: this.staleAnchor ? "not present" : text.slice(0, 5) };
-          ack(lines, 12, [], { comments: [{ op }] }, "sharejs-text-ot");
+          ack(lines, version, [], { comments: [{ op }] }, this.otType);
+        } else if (event === "applyOtUpdate") {
+          this.onWrite?.();
+          this.otRequests.push(docId);
+          const emit = (name: string, ...args: unknown[]) => queueMicrotask(() => frame(this.modern
+            ? "42" + JSON.stringify([name, ...args])
+            : "5:::" + JSON.stringify({ name, args })));
+          ack();
+          const failure = (!this.failDoc || this.failDoc === docId) && this.otFailure;
+          if (failure === "disconnect") return queueMicrotask(() => events.emit("close"));
+          const reject = () => emit("otUpdateError", "rejected", { doc_id: docId });
+          if (failure || update.v !== version || update.doc !== docId) return reject();
+          let text = this.docText(docId);
+          for (const { p, i, d } of update.op) {
+            if (d && !text.startsWith(d, p)) return reject();
+            text = text.slice(0, p) + (i ?? "") + text.slice(p + (d?.length ?? 0));
+          }
+          text = this.concurrentPrefix + text;
+          if (docId === this.project.rootDoc_id) this.main = text;
+          else if (docId === "d2") this.second = text;
+          else this.created.get(docId)!.text = text;
+          this.versions.set(docId, version + (this.concurrentPrefix ? 2 : 1));
+          emit("otUpdateApplied", { doc: docId, v: version });
         }
       },
     });

@@ -133,7 +133,7 @@ export interface PublicationOpRecord {
   publicationId: string;
   opIndex: number;
   path: string;
-  kind: "create_folder" | "upload_asset" | "create_doc" | "update_doc";
+  kind: "create_folder" | "upload_asset" | "create_doc" | "update_doc" | "git_push";
   status: PublicationStatus;
   errorCode?: OverleafErrorCode;
   updatedAt: number;

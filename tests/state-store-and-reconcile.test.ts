@@ -367,6 +367,77 @@ describe("private state", () => {
     expect(store.consumeChangeSet(changeSetId).consumedAt).toBeDefined();
   });
 
+  it("rejects a journal whose operations do not match the pinned transport", () => {
+    const web = store.createChangeSet(plan);
+    const git = store.createChangeSet({ ...plan, transport: "git" });
+    expect(() => store.createPublication(web.changeSetId, [{ kind: "git_push", path: "main.tex" }])).toThrow();
+    expect(() => store.createPublication(git.changeSetId, [{ kind: "update_doc", path: "main.tex" }])).toThrow();
+    for (const preview of [web, git]) expect(store.getChangeSet(preview.changeSetId)?.consumedAt).toBeUndefined();
+  });
+
+  it("requires reconciliation if the publisher stopped between two operations", () => {
+    const { changeSetId } = store.createChangeSet(plan);
+    const { publicationId } = store.createPublication(changeSetId, [
+      { kind: "create_doc", path: "new.tex" }, { kind: "update_doc", path: "new.tex" },
+    ]);
+    store.updatePublicationOp(publicationId, 0, "in_flight");
+    store.updatePublicationOp(publicationId, 0, "verified");
+    store.close();
+    store = open();
+    expect(store.getPublication(publicationId)?.status).toBe("in_flight");
+    expect(store.recoveryOperations(plan.projectKey)).toMatchObject([{ publicationId, status: "pending" }]);
+  });
+
+  it("commits a verified Web op and its matching baseline atomically", () => {
+    const { changeSetId } = store.createChangeSet(plan);
+    const { publicationId } = store.createPublication(changeSetId, [{ kind: "update_doc", path: "main.tex" }]);
+    const entry = { path: "main.tex", kind: "doc", sha256: "a".repeat(64), docId: "d", docVersion: 13 } as const;
+    store.updatePublicationOp(publicationId, 0, "in_flight");
+    for (const bad of ["unknown", "verified_with_concurrent_changes"] as const) {
+      expect(() => store.updatePublicationOp(publicationId, 0, bad, undefined, entry)).toThrow();
+    }
+    expect(() => store.updatePublicationOp(publicationId, 0, "verified", undefined,
+      { ...entry, path: "other.tex" })).toThrow();
+    expect(store.listBaselines(plan.projectKey)).toEqual([]);
+    expect(store.getPublication(publicationId)?.status).toBe("in_flight");
+    store.updatePublicationOp(publicationId, 0, "verified", undefined, entry);
+    store.close();
+    store = open();
+    expect(store.getPublication(publicationId)?.status).toBe("verified");
+    expect(store.listBaselines(plan.projectKey)).toMatchObject([{ ...entry, baseBlobId: entry.sha256 }]);
+  });
+
+  it("atomically skips unsent work on interruption and keeps partial writes blocked across restarts", () => {
+    const next = store.createChangeSet(plan);
+    const { changeSetId } = store.createChangeSet(plan);
+    const ops = ["one.tex", "two.tex", "three.tex"].map(path => ({ path, kind: "update_doc" as const }));
+    const { publicationId } = store.createPublication(changeSetId, ops);
+    store.updatePublicationOp(publicationId, 0, "in_flight");
+    store.updatePublicationOp(publicationId, 0, "verified");
+    store.updatePublicationOp(publicationId, 1, "in_flight");
+    store.updatePublicationOp(publicationId, 1, "unknown", "OUTCOME_UNKNOWN");
+    store.close();
+    store = open();
+    expect(store.getPublication(publicationId)?.status).toBe("partial");
+    expect(store.listPublicationOps(publicationId).map(op => op.status)).toEqual(["verified", "unknown", "skipped"]);
+    expect(store.recoveryOperations(plan.projectKey)).toMatchObject([{ path: "two.tex" }]);
+    expect(() => store.createPublication(next.changeSetId, ops)).toThrow(expect.objectContaining({ code: "OUTCOME_UNKNOWN" }));
+    expect(store.getChangeSet(next.changeSetId)?.consumedAt).toBeUndefined();
+  });
+
+  it("requires the complete set of pushed files to advance a verified Git publication", () => {
+    const { changeSetId } = store.createChangeSet({ ...plan, transport: "git" });
+    const files = ["a.tex", "b.tex"].map(path => ({ path, kind: "doc" as const, sha256: "b".repeat(64), gitCommit: "c".repeat(40) }));
+    const { publicationId } = store.createPublication(changeSetId, files.map(({ path }) => ({ path, kind: "git_push" })));
+    store.updateGitPublication(publicationId, "in_flight");
+    expect(() => store.updateGitPublication(publicationId, "verified", files.slice(1))).toThrow();
+    expect(store.listBaselines(plan.projectKey)).toEqual([]);
+    expect(store.listPublicationOps(publicationId).map(op => op.status)).toEqual(["in_flight", "in_flight"]);
+    store.updateGitPublication(publicationId, "verified", files);
+    expect(store.listBaselines(plan.projectKey)).toMatchObject(files);
+    expect(store.getPublication(publicationId)?.status).toBe("verified");
+  });
+
   it("refuses to persist manuscript content or credentials in plan metadata", () => {
     for (const value of [{ files: [{ content: "manuscript" }] }, { cookie: "abc" }, { token: "abc" }]) {
       expect(() => store.createChangeSet({ ...plan, planJson: JSON.stringify(value) })).toThrow();
@@ -450,6 +521,13 @@ describe("managed workspaces and pull", () => {
     const current = await inspect();
     expect(existsSync(join(home, "blobs"))).toBe(false);
     expect(current.snapshotId).toBe((await scan()).snapshotId);
+  });
+
+  it("classifies TikZ, BibTeX and editable build files as documents while preserving binary figures", async () => {
+    for (const name of ["plot.TikZ", "thesis.latex", "refs.bibtex", ".latexmkrc", "plot.svg"]) write(name, "file");
+    expect((await inspect()).entries.map(e => [e.path, e.kind])).toEqual([
+      [".latexmkrc", "doc"], ["plot.TikZ", "doc"], ["plot.svg", "file"], ["refs.bibtex", "doc"], ["thesis.latex", "doc"],
+    ]);
   });
 
   it("bounds the number of managed workspace files", async () => {

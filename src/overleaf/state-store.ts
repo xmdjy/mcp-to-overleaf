@@ -60,6 +60,9 @@ const schema = `
     opIndex INTEGER NOT NULL, path TEXT NOT NULL, kind TEXT NOT NULL, status TEXT NOT NULL,
     errorCode TEXT, updatedAt INTEGER NOT NULL, PRIMARY KEY(publicationId, opIndex)
   ) STRICT;
+  CREATE TABLE IF NOT EXISTS publication_reconciliations (
+    publicationId TEXT PRIMARY KEY REFERENCES publications(publicationId), reconciledAt INTEGER NOT NULL
+  ) STRICT;
   CREATE TABLE IF NOT EXISTS builds (
     buildId TEXT PRIMARY KEY, projectKey TEXT NOT NULL, snapshotId TEXT NOT NULL,
     buildIdentityHash TEXT NOT NULL, root TEXT NOT NULL, target TEXT NOT NULL,
@@ -406,12 +409,15 @@ export class StateStore {
     return this.one("SELECT workspaceId,remoteRoot FROM workspace_sync WHERE projectKey=?", key);
   }
 
-  recordPull(binding: ProjectBinding, root: string | undefined, verified: SourceEntry[], removed: string[]): void {
+  recordPull(
+    binding: ProjectBinding, root: string | undefined, verified: SourceEntry[], removed: string[],
+    reconciled: string[] = [],
+  ): void {
     const key = projectKey(binding);
     this.transaction(() => {
       const current = this.getBinding(binding.alias);
       if (!current || current.workspaceId !== binding.workspaceId || current.localRoot !== binding.localRoot ||
-          projectKey(current) !== key) {
+          current.syncBackend !== binding.syncBackend || projectKey(current) !== key) {
         throw new OverleafMcpError("STALE_BASE", "The project binding changed during pull.");
       }
       this.run(
@@ -424,6 +430,18 @@ export class StateStore {
       }
       for (const path of removed) {
         this.run("DELETE FROM sync_baselines WHERE projectKey=? AND path=?", key, validateProjectRelativePath(path));
+      }
+      // Preserve what was actually observed at publication time. A later pull
+      // establishes a new reference point without claiming an old write succeeded.
+      for (const id of new Set(reconciled)) {
+        this.run(
+          `INSERT INTO publication_reconciliations(publicationId,reconciledAt)
+           SELECT publicationId,? FROM publications WHERE publicationId=? AND projectKey=?`,
+          updatedAt, id, key,
+        );
+      }
+      if (reconciled.length) {
+        this.run("DELETE FROM change_sets WHERE projectKey=? AND direction='publish' AND consumedAt IS NULL", key);
       }
     });
   }
@@ -515,8 +533,13 @@ export class StateStore {
     return this.transaction(() => {
       const publicationId = randomUUID();
       const plan = this.consume(changeSetId, publicationId);
-      if (plan.direction !== "publish" || !ops.length) {
-        throw new OverleafMcpError("INVALID_ARGS", "Expected a publish plan with at least one operation.");
+      if (plan.direction !== "publish" || !ops.length ||
+          (plan.transport !== "git" && plan.transport !== "web-ot") ||
+          ops.some(op => (op.kind === "git_push") !== (plan.transport === "git"))) {
+        throw new OverleafMcpError("INVALID_ARGS", "Expected operations matching the publish preview's transport.");
+      }
+      if (this.recoveryOperations(plan.projectKey).length) {
+        throw new OverleafMcpError("OUTCOME_UNKNOWN", "Reconcile the previous publication before publishing again.");
       }
       const now = Date.now();
       this.run(
@@ -557,8 +580,22 @@ export class StateStore {
   listUnfinishedPublications(key: string): PublicationRecord[] {
     return this.all(
       `SELECT * FROM publications WHERE projectKey=?
+      AND publicationId NOT IN (SELECT publicationId FROM publication_reconciliations)
       AND status IN ('pending','in_flight','unknown','partial') ORDER BY createdAt`,
       key,
+    );
+  }
+
+  recoveryOperations(key: string): PublicationOpRecord[] {
+    // A partial publication may include an unknown outcome. A crash between
+    // two Web writes can also leave an in-flight publication with pending work.
+    return this.all(
+      `SELECT o.* FROM publication_ops o JOIN publications p USING(publicationId)
+       LEFT JOIN publication_reconciliations r USING(publicationId)
+       WHERE p.projectKey=? AND r.publicationId IS NULL
+         AND (o.status IN ('in_flight','unknown','verified_with_concurrent_changes')
+              OR (p.status='in_flight' AND o.status='pending'))
+       ORDER BY p.createdAt, o.opIndex`, key,
     );
   }
 
@@ -571,15 +608,22 @@ export class StateStore {
     index: number,
     status: Exclude<PublicationStatus, "pending" | "partial">,
     errorCode?: OverleafErrorCode,
+    entry?: SourceEntry,
   ): void {
     this.transaction(() => {
-      const states = this.listPublicationOps(id).map(op => op.status);
+      const op = this.one<PublicationOpRecord>(
+        "SELECT * FROM publication_ops WHERE publicationId=? AND opIndex=?", id, index,
+      );
       const expected = status === "in_flight" || status === "skipped" ? "pending" : "in_flight";
-      if (states[index] !== expected) {
+      if (op?.status !== expected || op.kind === "git_push" ||
+          (entry && (status !== "verified" || entry.path !== op.path))) {
         throw new OverleafMcpError("INVALID_ARGS", "Invalid publication operation transition.");
       }
       const now = Date.now();
-      states[index] = status;
+      if (entry) {
+        const { projectKey } = this.getPublication(id)!;
+        this.saveBaseline({ ...entry, projectKey, baseBlobId: entry.sha256, updatedAt: now });
+      }
       this.run(
         "UPDATE publication_ops SET status=?, errorCode=?, updatedAt=? WHERE publicationId=? AND opIndex=?",
         status,
@@ -588,12 +632,47 @@ export class StateStore {
         id,
         index,
       );
+      if (status === "unknown" || status === "failed") {
+        this.run(
+          "UPDATE publication_ops SET status='skipped', updatedAt=? WHERE publicationId=? AND status='pending'",
+          now, id,
+        );
+      }
+      const states = this.all<{ status: PublicationStatus }>(
+        "SELECT DISTINCT status FROM publication_ops WHERE publicationId=?", id,
+      );
       this.run(
         "UPDATE publications SET status=?, updatedAt=? WHERE publicationId=?",
-        publicationStatus(states),
+        publicationStatus(states.map(row => row.status)),
         now,
         id,
       );
+    });
+  }
+
+  /** A single Git ref update verifies all paths together. */
+  updateGitPublication(
+    id: string, status: "in_flight" | "verified" | "unknown" | "failed",
+    entries: SourceEntry[] = [], errorCode?: OverleafErrorCode,
+  ): void {
+    this.transaction(() => {
+      const expected = status === "in_flight" ? "pending" : "in_flight";
+      const ops = this.listPublicationOps(id);
+      const paths = new Set(entries.map(e => e.path));
+      const mismatch = status === "verified"
+        ? entries.length !== ops.length || paths.size !== ops.length || ops.some(op => !paths.has(op.path))
+        : entries.length !== 0;
+      if (!ops.length || mismatch || ops.some(op => op.status !== expected || op.kind !== "git_push")) {
+        throw new OverleafMcpError("INVALID_ARGS", "Invalid Git publication transition or path set.");
+      }
+      const now = Date.now();
+      const { projectKey } = this.getPublication(id)!;
+      for (const entry of entries) {
+        this.saveBaseline({ ...entry, projectKey, baseBlobId: entry.sha256, updatedAt: now });
+      }
+      this.run("UPDATE publication_ops SET status=?,errorCode=?,updatedAt=? WHERE publicationId=?",
+        status, errorCode ?? null, now, id);
+      this.run("UPDATE publications SET status=?,updatedAt=? WHERE publicationId=?", status, now, id);
     });
   }
 

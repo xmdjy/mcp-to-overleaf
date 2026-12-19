@@ -3,7 +3,7 @@ import { KILL_GRACE_MS, MAX_LOG_BYTES } from "../config.js";
 import { OverleafMcpError } from "../overleaf/errors.js";
 
 export interface ProcessOptions {
-  input?: string;
+  input?: string | Buffer;
   cwd?: string;
   timeoutMs?: number;
   maxOutputBytes?: number;
@@ -55,6 +55,16 @@ export async function runProcess(
   args: string[],
   options: ProcessOptions = {},
 ): Promise<ProcessResult> {
+  const result = await runProcessBytes(command, args, options);
+  return { ...result, stdout: result.stdout.toString() };
+}
+
+/** Binary stdout is required for Git blobs and NUL-delimited tree records. */
+export async function runProcessBytes(
+  command: string,
+  args: string[],
+  options: ProcessOptions = {},
+): Promise<Omit<ProcessResult, "stdout"> & { stdout: Buffer }> {
   const { input, cwd, timeoutMs = 180000, signal, maxOutputBytes = MAX_LOG_BYTES } = options;
   if (signal?.aborted) throw new OverleafMcpError("CANCELLED", "Process cancelled.");
   if (
@@ -66,10 +76,22 @@ export async function runProcess(
   ) {
     throw new OverleafMcpError("INVALID_ARGS", "Invalid process limits.");
   }
+  const env = sanitizedEnv(options.env);
+  // Never inherit Git configuration, repository selectors, tracing, or tokens.
+  // Only explicit Git requests can opt into these variables.
+  if (command === "git") {
+    for (const key of [
+      "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL", "GIT_TERMINAL_PROMPT", "GIT_ALLOW_PROTOCOL",
+      "GIT_INDEX_FILE", "GIT_ASKPASS", "MCP_GIT_TOKEN",
+    ]) {
+      const value = options.env?.[key];
+      if (value !== undefined) env[key] = value;
+    }
+  }
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, {
       cwd,
-      env: sanitizedEnv(options.env),
+      env,
       detached: !windows,
       windowsHide: true,
       stdio: "pipe",
@@ -125,7 +147,7 @@ export async function runProcess(
       else
         resolve({
           code: code ?? -1,
-          stdout: Buffer.concat(stdout).toString(),
+          stdout: Buffer.concat(stdout),
           stderr: Buffer.concat(stderr).toString(),
         });
     });

@@ -7,7 +7,7 @@ export interface WebRequest {
   path: string;
   method?: string;
   headers?: Record<string, string>;
-  body?: string | Buffer;
+  body?: string | Buffer | FormData;
   signal?: AbortSignal;
   maxBytes?: number;
   /** Build-scoped resources must never resolve to a different URL, even on this origin. */

@@ -5,7 +5,7 @@ import { OverleafMcpError } from "../overleaf/errors.js";
 import type { SourceSnapshot } from "../overleaf/types.js";
 import { projectKey } from "../overleaf/project-resolver.js";
 import { createSnapshot } from "../overleaf/snapshot.js";
-import { compareSources, projectFor, scanLocal, webFor, workspaceInfo, type Project } from "./project.js";
+import { compareSync, projectFor, scanLocal, webFor, workspaceInfo, type Project } from "./project.js";
 import {
   buildProgressHandler,
   formatErrorResult,
@@ -47,18 +47,22 @@ async function projectStatus(deps: ToolRuntimeDeps, project: Project, refresh: b
   }
   const workspace = { ...identity, localRoot: info.localRoot, available: info.exists };
   const base = createSnapshot(info.key, binding.syncBackend, info.base);
-  const baseline = { associated: info.associated, baseSnapshotId: base.snapshotId };
+  const recovery = deps.state.recoveryOperations(info.key);
+  const baseline = { associated: info.associated, baseSnapshotId: base.snapshotId, backend: binding.syncBackend,
+    ...(recovery.length && { recovery, requiresPull: true }) };
   // Normal status compares local files to the reconciled base. Only refresh
   // checks live divergence, without advancing the baseline.
   let remoteError;
-  if (refresh && binding.syncBackend === "web" && (info.exists || info.associated)) {
+  if (refresh && binding.syncBackend !== "local" && (info.exists || info.associated || binding.syncBackend === "git")) {
+    let release;
     try {
-      const web = await webFor(deps, project);
-      const { changes, remote, local, localDiverged } = await compareSources(deps, binding, web, signal);
+      if (binding.syncBackend === "git") release = deps.state.acquireProjectLock(project);
+      const { changes, remote, local, localDiverged } = await compareSync(deps, binding, signal, "status");
       return {
         workspace, latestBuild: build(local),
         sync: {
           ...baseline, snapshotId: local.snapshotId, localDiverged, remoteSnapshotId: remote.snapshotId,
+          ...("gitCommit" in remote && { gitCommit: remote.gitCommit, branch: remote.branch }),
           incoming: changes.filter(c => c.status === "incoming").length,
           outgoing: changes.filter(c => c.status === "outgoing").length,
           conflicts: changes.filter(c => c.status === "conflict" || c.status === "first_association_conflict").length,
@@ -67,6 +71,8 @@ async function projectStatus(deps: ToolRuntimeDeps, project: Project, refresh: b
     } catch (error) {
       if (!(error instanceof OverleafMcpError) || error.code === "CANCELLED") throw error;
       remoteError = error.code;
+    } finally {
+      release?.();
     }
   }
   const local = info.exists || info.associated ? await scanLocal(deps, info) : undefined;
@@ -82,7 +88,7 @@ export function registerStatus(server: McpServer, deps: ToolRuntimeDeps) {
     "overleaf_status",
     {
       description:
-        "Check profile authentication, local tools and project prerequisites. Git credentials are not tested against a remote.",
+        "Check authentication, local tools and project prerequisites. Refresh to compare with the bound remote.",
       annotations: readOnlyAnnotations,
       inputSchema: z
         .object({ project: z.string().min(1).optional(), refresh: z.boolean().optional() })
@@ -94,7 +100,8 @@ export function registerStatus(server: McpServer, deps: ToolRuntimeDeps) {
         const project = args.project ? await projectFor(deps, args.project) : undefined;
         await progress(0, 1, "Checking tools and authentication");
         const status = await deps.capabilities.status({ project, refresh: args.refresh });
-        const details = project && await projectStatus(deps, project, !!args.refresh && status.source.web, extra.signal);
+        const refresh = !!args.refresh && (project?.binding?.syncBackend === "git" || status.source.web);
+        const details = project && await projectStatus(deps, project, refresh, extra.signal);
         if (details?.workspace) status.source.local = details.workspace.available;
         await progress(1, 1, "Checks complete");
         const tools = Object.entries(status.local)
@@ -104,6 +111,7 @@ export function registerStatus(server: McpServer, deps: ToolRuntimeDeps) {
           "**" + status.profile + "** at " + status.origin,
           status.project && "Project " + status.project.projectId + " · " + (status.project.syncBackend ?? "unbound"),
           "Web " + status.auth.web + " · Git " + status.auth.git,
+          details?.sync && "requiresPull" in details.sync && details.sync.requiresPull && "Reconcile with overleaf_pull before publishing.",
           details?.sync && "localDiverged" in details.sync && details.sync.localDiverged && "Local edits differ from the baseline.",
           details?.latestBuild && `Latest build ${details.latestBuild.buildId} · ${details.latestBuild.stale ? "stale" : details.latestBuild.status}`,
           "Local tools " + (tools.join(", ") || "none detected"),

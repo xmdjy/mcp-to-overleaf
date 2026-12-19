@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type WebSocket from "ws";
 import { MAX_HTTP_JSON_BYTES, MAX_OT_DOC_BYTES, MAX_ZIP_ENTRIES } from "../../../config.js";
 import { OverleafMcpError } from "../../../overleaf/errors.js";
@@ -6,6 +7,7 @@ import type { StoredCredential } from "../../../overleaf/types.js";
 import { assertNoCaseCollisions, validateProjectRelativePath } from "../../../utils/path-guard.js";
 import { sessionHeaders } from "../session.js";
 import type { WebTransport } from "../transport.js";
+import type { OtOperation } from "./ot.js";
 import { decodePacket, encodePacket, type Framing, type Packet } from "./packets.js";
 
 export type Entity = { path: string; kind: "doc"; docId: string } | { path: string; kind: "file"; fileId: string };
@@ -15,6 +17,7 @@ export interface ProjectTree {
   compiler?: string;
   entities: Entity[];
   folders: string[];
+  folderIds: Map<string, string>;
 }
 
 export interface JoinedDoc {
@@ -53,11 +56,19 @@ function projectTree(projectId: string, payload: unknown): ProjectTree {
   const root = project.rootFolder;
   if (Array.isArray(root) && root.length !== 1) invalid();
   const folders: string[] = [], entities: Entity[] = [];
+  const folderIds = new Map<string, string>();
   const queue = [{ prefix: "", folder: record(Array.isArray(root) ? root[0] : root) }];
   const ids = new Set<string>();
   let remaining = MAX_HTTP_JSON_BYTES;
   for (const { prefix, folder } of queue) {
     if (!("docs" in folder || "fileRefs" in folder || "folders" in folder)) invalid();
+    const folderId = folder._id ?? folder.id;
+    if (folderId != null) {
+      const id = identifier(folderId);
+      if (ids.has(id)) invalid();
+      ids.add(id);
+      folderIds.set(prefix.slice(0, -1), id);
+    }
     for (const key of ["docs", "fileRefs", "folders"]) {
       for (const raw of items(folder[key])) {
         if (entities.length + folders.length >= MAX_ZIP_ENTRIES) {
@@ -92,12 +103,17 @@ function projectTree(projectId: string, payload: unknown): ProjectTree {
     rootDoc_id: rootId == null ? undefined : identifier(rootId),
     root: entities.find(e => e.kind === "doc" && e.docId === rootId)?.path,
     compiler: project.compiler == null ? undefined : identifier(project.compiler),
-    entities, folders,
+    entities, folders, folderIds,
   };
 }
 
 function decodeDoc(docId: string, [lines, version, , ranges, type]: unknown[]): JoinedDoc {
   if (typeof version !== "number" || !Number.isSafeInteger(version) || version < 0) invalid();
+  // Keep read-only support for older line arrays, including unrecognized tags.
+  if (type != null && type !== "history-ot" && type !== "sharejs-text-ot" &&
+      (!Array.isArray(lines) || typeof type !== "string" || !/^[\w-]{1,128}$/.test(type))) {
+    throw new OverleafMcpError("UNSUPPORTED_OT_FORMAT", "Unsupported document OT format.");
+  }
   let text: string;
   if (type === "history-ot") {
     // In History OT the first argument is StringFileRawData, including anchors.
@@ -129,19 +145,27 @@ function rejected(error: unknown) {
   return new OverleafMcpError("ACCESS_DENIED", "Overleaf rejected the realtime request.");
 }
 
+/** Only an explicit negative response establishes failure after transmit. */
+export class UpdateRejected extends OverleafMcpError {}
+
 interface Pending {
   id: number;
-  event: "joinProject" | "joinDoc";
+  event: "joinProject" | "joinDoc" | "applyOtUpdate";
+  update?: { doc: string; v: number; ack?: boolean; applied?: number };
   resolve: (args: unknown[]) => void;
   reject: (error: OverleafMcpError) => void;
 }
 
-/** One outstanding read per connection. Never retries after a socket failure. */
+/** One outstanding request per connection. Never retries after a socket failure. */
 export class RealtimeConnection {
   private lastId = 0;
   private welcome?: unknown[];
   private pending?: Pending;
-  private failure?: OverleafMcpError;
+  private readonly failure = new AbortController();
+
+  get failureSignal() {
+    return this.failure.signal;
+  }
 
   private constructor(
     private readonly socket: WebSocket,
@@ -192,8 +216,8 @@ export class RealtimeConnection {
   private cancel = () => this.fail(new OverleafMcpError("CANCELLED", "Realtime request cancelled."));
 
   private fail(error: OverleafMcpError) {
-    this.failure ??= this.signal.aborted ? new OverleafMcpError("CANCELLED", "Realtime request cancelled.") : error;
-    this.pending?.reject(this.failure);
+    this.failure.abort(this.signal.aborted ? new OverleafMcpError("CANCELLED", "Realtime request cancelled.") : error);
+    this.pending?.reject(this.failureSignal.reason);
   }
 
   private send(packet: Packet) {
@@ -212,6 +236,23 @@ export class RealtimeConnection {
     const pending = this.pending;
     if (packet.type === "event") {
       if (packet.name === "connectionRejected") return this.fail(rejected(packet.args[0]));
+      if (packet.name === "otUpdateError") {
+        return this.fail(packet.args[0] === "update is too large"
+          ? new UpdateRejected("OUTPUT_LIMIT_EXCEEDED", "Overleaf rejected an oversized edit.")
+          : new UpdateRejected("SYNC_CONFLICT", "Overleaf rejected the document update."));
+      }
+      if (packet.name === "otUpdateApplied" && pending?.update && packet.args.length === 1) {
+        // Overleaf's DocumentUpdaterController emits only {doc, v} to the
+        // sender. A broadcast with an op (even identical text) is someone else's.
+        const message = record(packet.args[0]);
+        const { doc, v } = message;
+        const update = pending.update;
+        if (Object.keys(message).length === 2 && doc === update.doc &&
+            typeof v === "number" && Number.isSafeInteger(v) && v >= update.v) {
+          update.applied = v;
+          if (update.ack) pending.resolve([v]);
+        }
+      }
       if (packet.name === "joinProjectResponse") {
         // The welcome event can arrive before connect() returns to its caller.
         if (!this.lastId) this.welcome = packet.args;
@@ -219,20 +260,29 @@ export class RealtimeConnection {
       }
     } else if (packet.type === "ack" && pending?.id === packet.id) {
       const [error, ...args] = packet.args;
-      if (error) pending.reject(rejected(error));
-      else pending.resolve(args);
+      if (error) {
+        const reason = rejected(error);
+        return this.fail(pending.update ? new UpdateRejected(reason.code, reason.message) : reason);
+      }
+      if (!pending.update) return pending.resolve(args);
+      pending.update.ack = true;
+      if (pending.update.applied !== undefined) pending.resolve([pending.update.applied]);
     }
   }
 
-  private async request(event: Pending["event"], args: unknown[]) {
+  assertHealthy() {
     if (this.signal.aborted) this.cancel();
-    if (this.failure) throw this.failure;
+    this.failureSignal.throwIfAborted();
+  }
+
+  private async request(event: Pending["event"], args: unknown[], update?: Pending["update"]) {
+    this.assertHealthy();
     if (this.pending) throw new OverleafMcpError("PROJECT_BUSY", "A realtime request is already pending.");
     const id = ++this.lastId;
     let timer: NodeJS.Timeout | undefined;
     try {
       return await new Promise<unknown[]>((resolve, reject) => {
-        this.pending = { id, event, resolve, reject };
+        this.pending = { id, event, resolve, reject, update };
         const emit = () => this.send({ type: "event", name: event, args, id });
         // Modern Overleaf auto-joins from the handshake query. Older forks
         // require an explicit joinProject event after the connection opens.
@@ -249,13 +299,26 @@ export class RealtimeConnection {
   }
 
   async joinProject(): Promise<ProjectTree> {
-    if (this.failure) throw this.failure;
+    this.assertHealthy();
     const [project] = this.welcome ?? await this.request("joinProject", [{ project_id: this.projectId }]);
     return projectTree(this.projectId, project);
   }
 
   async joinDoc(docId: string): Promise<JoinedDoc> {
     return decodeDoc(docId, await this.request("joinDoc", [identifier(docId), { supportsHistoryOT: true }]));
+  }
+
+  async applyOtUpdate(doc: JoinedDoc, op: OtOperation, after: string): Promise<number> {
+    const { docId, version } = doc;
+    const update = { doc: docId, v: version };
+    // ShareJsUpdateManager checks the resulting snapshot before persisting
+    // untransformed edits. The length in this protocol counts UTF-16 units.
+    const hash = doc.otType === "sharejs-text-ot"
+      ? createHash("sha1").update("blob " + after.length + "\0").update(after).digest("hex")
+      : undefined;
+    const [applied] = await this.request("applyOtUpdate", [docId, { ...update, op, hash }], update);
+    this.assertHealthy();
+    return applied as number;
   }
 
   close() {
