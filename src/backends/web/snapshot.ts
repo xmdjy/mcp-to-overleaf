@@ -1,0 +1,78 @@
+import { MAX_ZIP_BYTES } from "../../config.js";
+import { OverleafMcpError } from "../../overleaf/errors.js";
+import { createIgnoreMatcher } from "../../overleaf/policy.js";
+import { projectKey } from "../../overleaf/project-resolver.js";
+import { createSnapshot, scanWorkspace, sha256 } from "../../overleaf/snapshot.js";
+import type { SourceEntry, SourceSnapshot, StoredCredential } from "../../overleaf/types.js";
+import { validateProjectRelativePath } from "../../utils/path-guard.js";
+import { withStagedZip } from "../local/workspace.js";
+import { RealtimeConnection } from "./realtime/connection.js";
+import { sessionHeaders } from "./session.js";
+import type { WebTransport } from "./transport.js";
+
+export interface SnapshotOptions {
+  policy?: Parameters<typeof createIgnoreMatcher>[0];
+  verifyPaths?: string[];
+  verifyRoot?: boolean;
+  signal?: AbortSignal;
+}
+
+export interface WebSnapshot extends SourceSnapshot {
+  historyVersion?: string;
+  rootDoc_id?: string;
+  root?: string;
+  compiler?: string;
+}
+
+function inconsistent(): never {
+  throw new OverleafMcpError("STALE_BASE", "Project entities or live text disagree with the downloaded ZIP.", {
+    nextAction: "Fetch a fresh snapshot once pending edits have synchronized.",
+  });
+}
+
+export async function fetchWebSnapshot(
+  transport: WebTransport,
+  credential: StoredCredential,
+  homeDir: string,
+  projectId: string,
+  options: SnapshotOptions & { signal: AbortSignal },
+): Promise<WebSnapshot> {
+  const { signal, policy = {} } = options;
+  const key = projectKey({ origin: credential.origin, projectId });
+  const connection = await RealtimeConnection.connect(transport, credential, projectId, signal);
+  try {
+    const { entities, rootDoc_id, root, compiler } = await connection.joinProject();
+    const response = await transport.request({
+      origin: credential.origin, headers: sessionHeaders(credential), method: "GET",
+      path: `/project/${projectId}/download/zip`, maxBytes: MAX_ZIP_BYTES, signal,
+    });
+    if (response.status === 404) throw new OverleafMcpError("PROJECT_NOT_FOUND", "Project archive not found.");
+    if (response.status !== 200) throw new OverleafMcpError("PROTOCOL_UNSUPPORTED", "Unexpected ZIP response.");
+    const historyVersion = response.headers.get("X-History-Version") ?? undefined;
+    const effective = root ? { ...policy, roots: [...(policy.roots ?? []), root] } : policy;
+    const ignore = createIgnoreMatcher(effective);
+    const members = new Map(entities.filter(e => !ignore(e.path)).map(e => [e.path, e]));
+    const staged = await withStagedZip(homeDir, response.body, dir => scanWorkspace(homeDir, dir, key, effective));
+    if (members.size !== staged.entries.length) inconsistent();
+    const verify = new Set(options.verifyPaths?.map(validateProjectRelativePath));
+    if (options.verifyRoot && root && members.has(root)) verify.add(root);
+    const entries: SourceEntry[] = [];
+    for (const file of staged.entries) {
+      signal.throwIfAborted();
+      const entity = members.get(file.path);
+      if (!entity) inconsistent();
+      const entry: SourceEntry = { ...file, ...entity };
+      if (entity.kind === "doc" && verify.delete(file.path)) {
+        const doc = await connection.joinDoc(entity.docId);
+        if (sha256(doc.text) !== file.sha256) inconsistent();
+        entry.docVersion = doc.version;
+        entry.otType = doc.otType;
+      }
+      entries.push(entry);
+    }
+    if (verify.size) throw new OverleafMcpError("INVALID_PATH", "Verification requires a managed document path.");
+    return { ...createSnapshot(key, "web", entries), rootDoc_id, root, compiler, historyVersion };
+  } finally {
+    connection.close();
+  }
+}

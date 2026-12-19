@@ -4,6 +4,9 @@ import { NativeWebTransport } from "./backends/web/transport.js";
 import { Capabilities, type ToolProbe } from "./overleaf/capabilities.js";
 import { createCredentialStore } from "./overleaf/credentials.js";
 import { StateStore } from "./overleaf/state-store.js";
+import { registerArtifact } from "./tools/artifact.js";
+import { registerBuild } from "./tools/build.js";
+import { registerPull } from "./tools/pull.js";
 import { registerInspect } from "./tools/inspect.js";
 import type { ToolRuntimeDeps } from "./tools/shared.js";
 import { registerStatus } from "./tools/status.js";
@@ -49,6 +52,9 @@ export function createMcpOverleafServer(overrides: ServerOverrides = {}): McpSer
     server.server.onclose = dispose;
     registerStatus(server, deps);
     registerInspect(server, deps);
+    registerPull(server, deps);
+    registerBuild(server, deps);
+    registerArtifact(server, deps);
     return server;
   } catch (error) {
     dispose();

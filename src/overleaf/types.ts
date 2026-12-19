@@ -76,6 +76,7 @@ export interface SourceEntry {
   path: string;
   kind: "doc" | "file";
   sha256: string;
+  size?: number;
   docId?: string;
   docVersion?: number;
   otType?: string;

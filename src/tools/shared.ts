@@ -10,10 +10,14 @@ import { redact, redactMetadata } from "../utils/redact.js";
 
 export interface ToolRuntimeDeps {
   config: Config;
-  state: Pick<StateStore, "listBindings" | "close">;
+  state: Pick<StateStore,
+    | "listBindings" | "close" | "getBinding" | "saveBinding" | "listBaselines" | "recordPull"
+    | "getWorkspaceSync" | "assertWorkspaceAvailable" | "acquireProjectLock" | "createChangeSet" | "getChangeSet" | "consumeChangeSet"
+    | "getBuild" | "saveBuild" | "latestBuild" | "pruneBuilds"
+  >;
   credentials: CredentialStore;
   webTransport: WebTransport;
-  capabilities: Pick<Capabilities, "status" | "close">;
+  capabilities: Pick<Capabilities, "status" | "close"> & Partial<Pick<Capabilities, "localStatus">>;
 }
 
 export const readOnlyAnnotations = {
@@ -22,6 +26,8 @@ export const readOnlyAnnotations = {
   idempotentHint: true,
   openWorldHint: true,
 };
+
+export const actionAnnotations = { ...readOnlyAnnotations, readOnlyHint: false, idempotentHint: false };
 
 export function formatSuccessResult(markdown: string, data: object): CallToolResult {
   return {

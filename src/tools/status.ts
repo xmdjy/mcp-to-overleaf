@@ -1,6 +1,11 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { resolveProject } from "../overleaf/project-resolver.js";
+import { isBuildStale } from "../latex/artifacts.js";
+import { OverleafMcpError } from "../overleaf/errors.js";
+import type { SourceSnapshot } from "../overleaf/types.js";
+import { projectKey } from "../overleaf/project-resolver.js";
+import { createSnapshot } from "../overleaf/snapshot.js";
+import { compareSources, projectFor, scanLocal, webFor, workspaceInfo, type Project } from "./project.js";
 import {
   buildProgressHandler,
   formatErrorResult,
@@ -8,6 +13,69 @@ import {
   readOnlyAnnotations,
   type ToolRuntimeDeps,
 } from "./shared.js";
+
+async function projectStatus(deps: ToolRuntimeDeps, project: Project, refresh: boolean, signal: AbortSignal) {
+  const { binding } = project;
+  const latest = deps.state.latestBuild(projectKey(project));
+  function build(source?: SourceSnapshot, basis: "web" | "workspace" = "workspace") {
+    return latest && {
+      buildId: latest.buildId, snapshotId: latest.snapshotId, target: latest.target, status: latest.status,
+      stale: isBuildStale(latest, source), stalenessBasis: source ? basis : "build_only",
+    };
+  }
+
+  if (!binding) {
+    if (latest && refresh) {
+      try {
+        const web = await webFor(deps, project, JSON.parse(latest.summaryJson).profile);
+        const remote = await web.snapshot(project.projectId, { signal });
+        return { latestBuild: build(remote, "web") };
+      } catch (error) {
+        if (!(error instanceof OverleafMcpError) || error.code === "CANCELLED") throw error;
+        return { latestBuild: build(), sync: { remoteError: error.code } };
+      }
+    }
+    return { latestBuild: build() };
+  }
+  const identity = { workspaceId: binding.workspaceId, managed: !binding.localRoot };
+  let info;
+  try {
+    info = workspaceInfo(deps, binding);
+  } catch (error) {
+    if (!(error instanceof OverleafMcpError)) throw error;
+    return { workspace: { ...identity, available: false, error: error.code }, latestBuild: build() };
+  }
+  const workspace = { ...identity, localRoot: info.localRoot, available: info.exists };
+  const base = createSnapshot(info.key, binding.syncBackend, info.base);
+  const baseline = { associated: info.associated, baseSnapshotId: base.snapshotId };
+  // Normal status compares local files to the reconciled base. Only refresh
+  // checks live divergence, without advancing the baseline.
+  let remoteError;
+  if (refresh && binding.syncBackend === "web" && (info.exists || info.associated)) {
+    try {
+      const web = await webFor(deps, project);
+      const { changes, remote, local, localDiverged } = await compareSources(deps, binding, web, signal);
+      return {
+        workspace, latestBuild: build(local),
+        sync: {
+          ...baseline, snapshotId: local.snapshotId, localDiverged, remoteSnapshotId: remote.snapshotId,
+          incoming: changes.filter(c => c.status === "incoming").length,
+          outgoing: changes.filter(c => c.status === "outgoing").length,
+          conflicts: changes.filter(c => c.status === "conflict" || c.status === "first_association_conflict").length,
+        },
+      };
+    } catch (error) {
+      if (!(error instanceof OverleafMcpError) || error.code === "CANCELLED") throw error;
+      remoteError = error.code;
+    }
+  }
+  const local = info.exists || info.associated ? await scanLocal(deps, info) : undefined;
+  const sync = {
+    ...baseline, snapshotId: local?.snapshotId, remoteError,
+    localDiverged: !!local && local.snapshotId !== base.snapshotId,
+  };
+  return { workspace, latestBuild: build(local), sync };
+}
 
 export function registerStatus(server: McpServer, deps: ToolRuntimeDeps) {
   server.registerTool(
@@ -23,9 +91,11 @@ export function registerStatus(server: McpServer, deps: ToolRuntimeDeps) {
     async (args, extra) => {
       try {
         const progress = buildProgressHandler(extra);
-        const project = args.project ? resolveProject(args.project, deps.config, deps.state.listBindings()) : undefined;
+        const project = args.project ? await projectFor(deps, args.project) : undefined;
         await progress(0, 1, "Checking tools and authentication");
         const status = await deps.capabilities.status({ project, refresh: args.refresh });
+        const details = project && await projectStatus(deps, project, !!args.refresh && status.source.web, extra.signal);
+        if (details?.workspace) status.source.local = details.workspace.available;
         await progress(1, 1, "Checks complete");
         const tools = Object.entries(status.local)
           .filter(([, present]) => present)
@@ -34,11 +104,13 @@ export function registerStatus(server: McpServer, deps: ToolRuntimeDeps) {
           "**" + status.profile + "** at " + status.origin,
           status.project && "Project " + status.project.projectId + " · " + (status.project.syncBackend ?? "unbound"),
           "Web " + status.auth.web + " · Git " + status.auth.git,
+          details?.sync && "localDiverged" in details.sync && details.sync.localDiverged && "Local edits differ from the baseline.",
+          details?.latestBuild && `Latest build ${details.latestBuild.buildId} · ${details.latestBuild.stale ? "stale" : details.latestBuild.status}`,
           "Local tools " + (tools.join(", ") || "none detected"),
         ]
           .filter(Boolean)
           .join("\n\n");
-        return formatSuccessResult(text, status);
+        return formatSuccessResult(text, { ...status, ...details });
       } catch (error) {
         return formatErrorResult(error);
       }

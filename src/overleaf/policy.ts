@@ -31,6 +31,13 @@ const hardExclusions = new Set([
   "thumbs.db",
 ]);
 const generated = /\.(?:aux|log|blg|bcf|toc|out|fls|fdb_latexmk|synctex\.gz|run\.xml|nav|snm|vrb)$/i;
+export const PULL_STAGING_PREFIX = ".mcp-to-overleaf-pull-";
+
+export function isHardExcludedComponent(part: string): boolean {
+  const lower = part.toLowerCase();
+  // A displaced version left for manual recovery must never become a publish candidate.
+  return hardExclusions.has(lower) || lower.startsWith(".env") || lower.startsWith(PULL_STAGING_PREFIX);
+}
 
 type IgnoreOptions = Partial<Pick<ProjectBinding, "roots" | "defaultRoot" | "include" | "exclude">>;
 
@@ -43,12 +50,23 @@ export function createIgnoreMatcher({ roots = [], defaultRoot, include = [], exc
         .replace(/\.tex$/, "") + ".pdf",
     );
   }
+  const includedDirectories = include.filter(glob => glob.endsWith("/"));
   return (relativePath: string): boolean => {
+    const directory = /[\\/]$/.test(relativePath);
     const path = validateProjectRelativePath(relativePath.replace(/[\\/]$/, ""));
-    const lower = path.toLowerCase();
-    if (lower.split("/").some(part => hardExclusions.has(part) || part.startsWith(".env"))) return true;
-    if (generated.test(path) || compiled.has(lower)) return true;
-    const matches = (glob: string) => posix.matchesGlob(path, glob);
-    return (include.length > 0 && !include.some(matches)) || exclude.some(matches);
+    if (path.split("/").some(isHardExcludedComponent)) return true;
+    if (!directory && (generated.test(path) || compiled.has(path.toLowerCase()))) return true;
+    // Direct source reads and remote entity filters must honor the same excluded
+    // ancestors that a recursive scanner prunes. File includes never prune a directory.
+    const candidate = directory ? path + "/" : path;
+    let included = directory || !include.length || include.some(glob => posix.matchesGlob(path, glob));
+    if (exclude.length || includedDirectories.length) {
+      for (let i = candidate.indexOf("/"); i !== -1; i = candidate.indexOf("/", i + 1)) {
+        const parent = candidate.slice(0, i + 1);
+        if (exclude.some(glob => posix.matchesGlob(parent, glob))) return true;
+        if (includedDirectories.some(glob => posix.matchesGlob(parent, glob))) included = true;
+      }
+    }
+    return !included || (!directory && exclude.some(glob => posix.matchesGlob(path, glob)));
   };
 }

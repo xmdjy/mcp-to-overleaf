@@ -10,6 +10,8 @@ export interface WebRequest {
   body?: string | Buffer;
   signal?: AbortSignal;
   maxBytes?: number;
+  /** Build-scoped resources must never resolve to a different URL, even on this origin. */
+  rejectRedirects?: boolean;
 }
 
 export interface WebResponse {
@@ -125,7 +127,7 @@ export class NativeWebTransport implements WebTransport {
             if (!location) throw new OverleafMcpError("PROTOCOL_UNSUPPORTED", "Redirect has no location.");
             url = lockedUrl(url, location);
             if (/^\/login(?:\/|$)/i.test(url.pathname)) expired();
-            if (hop >= 5 || (method !== "GET" && method !== "HEAD")) {
+            if (request.rejectRedirects || hop >= 5 || (method !== "GET" && method !== "HEAD")) {
               throw new OverleafMcpError("PROTOCOL_UNSUPPORTED", "Unexpected Overleaf redirect.");
             }
             continue;

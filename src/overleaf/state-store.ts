@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { DatabaseSync, type SQLInputValue, type SQLOutputValue } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { MAX_RETAINED_BUILDS, type Config } from "../config.js";
-import { validateProjectRelativePath } from "../utils/path-guard.js";
+import { isPathWithin, validateProjectRelativePath } from "../utils/path-guard.js";
 import { redact } from "../utils/redact.js";
 import { OverleafMcpError, type OverleafErrorCode } from "./errors.js";
 import { validateProfile } from "./identity.js";
@@ -19,6 +19,7 @@ import type {
   PublicationOpRecord,
   PublicationRecord,
   PublicationStatus,
+  SourceEntry,
   SyncBaseline,
 } from "./types.js";
 
@@ -36,6 +37,9 @@ const schema = `
     projectKey TEXT NOT NULL, path TEXT NOT NULL, kind TEXT NOT NULL, sha256 TEXT NOT NULL,
     baseBlobId TEXT NOT NULL, docId TEXT, docVersion INTEGER, otType TEXT,
     fileId TEXT, gitCommit TEXT, updatedAt INTEGER NOT NULL, PRIMARY KEY(projectKey, path)
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS workspace_sync (
+    projectKey TEXT PRIMARY KEY, workspaceId TEXT NOT NULL, remoteRoot TEXT
   ) STRICT;
   CREATE TABLE IF NOT EXISTS project_locks (
     origin TEXT NOT NULL, projectId TEXT NOT NULL, pid INTEGER NOT NULL,
@@ -104,6 +108,12 @@ const metadataFields = new Set([
   "remoteHash",
   "size",
   "snapshotId",
+  "workspaceHash",
+  "workspaceId",
+  "targetDir",
+  "sourceVerification",
+  "localDiverged",
+  "profile",
   "projectId",
   "editorId",
   "remoteBuildId",
@@ -275,6 +285,25 @@ export class StateStore {
     return this.all<BindingRow>("SELECT * FROM project_bindings ORDER BY alias").map(decodeBinding);
   }
 
+  assertWorkspaceAvailable(binding: ProjectBinding): void {
+    for (const other of this.listBindings()) {
+      if (other.alias === binding.alias) continue;
+      const a = binding.localRoot, b = other.localRoot;
+      if ((a && b && (isPathWithin(a, b) || isPathWithin(b, a))) ||
+          (!a && !b && binding.workspaceId === other.workspaceId)) {
+        throw new OverleafMcpError("WORKSPACE_BUSY", "Another binding uses this workspace.");
+      }
+    }
+  }
+
+  private checkBindingLock(binding: ProjectIdentity) {
+    const { origin, projectId } = canonicalIdentity(binding);
+    const lock = this.one<{ pid: number; owner: string }>(
+      "SELECT pid,owner FROM project_locks WHERE origin=? AND projectId=?", origin, projectId,
+    );
+    if (lock && !this.owners.has(lock.owner) && !isDead(lock.pid)) throw busy();
+  }
+
   saveBinding(binding: ProjectBinding, options: { createOnly?: boolean } = {}): void {
     const { origin, projectId } = canonicalIdentity(binding);
     const { alias, localRoot, workspaceId, syncBackend, reviewPolicy, defaultRoot, roots, profile } = binding;
@@ -283,6 +312,11 @@ export class StateStore {
       if (previous && options.createOnly) {
         throw new OverleafMcpError("INVALID_ARGS", "This alias is already bound.");
       }
+      // A different project can target this directory while we're downloading.
+      // Serialize the overlap check with the claim, including CLI-created bindings.
+      this.assertWorkspaceAvailable(binding);
+      this.checkBindingLock(binding);
+      if (previous) this.checkBindingLock(previous);
       if (previous && !isDeepStrictEqual(previous, binding)) {
         // Even an ignore or review policy change invalidates a preview, but
         // preserve the base unless the underlying association has changed.
@@ -314,16 +348,22 @@ export class StateStore {
     });
   }
 
-  private invalidate(binding: ProjectIdentity, resetBase: boolean): void {
+  private invalidate(binding: ProjectBinding, resetBase: boolean): void {
     const key = projectKey(binding);
+    const association = this.getWorkspaceSync(key);
+    if (association && association.workspaceId !== binding.workspaceId) return;
     this.run("DELETE FROM change_sets WHERE projectKey=? AND consumedAt IS NULL", key);
-    if (resetBase) this.run("DELETE FROM sync_baselines WHERE projectKey=?", key);
+    if (resetBase) {
+      this.run("DELETE FROM sync_baselines WHERE projectKey=?", key);
+      this.run("DELETE FROM workspace_sync WHERE projectKey=?", key);
+    }
   }
 
   removeBinding(alias: string): boolean {
     return this.transaction(() => {
       const previous = this.getBinding(alias);
       if (!previous) return false;
+      this.checkBindingLock(previous);
       this.invalidate(previous, true);
       this.run("DELETE FROM project_bindings WHERE alias=?", alias);
       return true;
@@ -359,6 +399,33 @@ export class StateStore {
 
   listBaselines(key: string): SyncBaseline[] {
     return this.all("SELECT * FROM sync_baselines WHERE projectKey=? ORDER BY path", key);
+  }
+
+  // The association survives an empty remote tree, including removal of the last file.
+  getWorkspaceSync(key: string): { workspaceId: string; remoteRoot?: string } | undefined {
+    return this.one("SELECT workspaceId,remoteRoot FROM workspace_sync WHERE projectKey=?", key);
+  }
+
+  recordPull(binding: ProjectBinding, root: string | undefined, verified: SourceEntry[], removed: string[]): void {
+    const key = projectKey(binding);
+    this.transaction(() => {
+      const current = this.getBinding(binding.alias);
+      if (!current || current.workspaceId !== binding.workspaceId || current.localRoot !== binding.localRoot ||
+          projectKey(current) !== key) {
+        throw new OverleafMcpError("STALE_BASE", "The project binding changed during pull.");
+      }
+      this.run(
+        "INSERT OR REPLACE INTO workspace_sync(projectKey,workspaceId,remoteRoot) VALUES(?,?,?)",
+        key, binding.workspaceId, root ? validateProjectRelativePath(root) : null,
+      );
+      const updatedAt = Date.now();
+      for (const entry of verified) {
+        this.saveBaseline({ ...entry, projectKey: key, baseBlobId: entry.sha256, updatedAt });
+      }
+      for (const path of removed) {
+        this.run("DELETE FROM sync_baselines WHERE projectKey=? AND path=?", key, validateProjectRelativePath(path));
+      }
+    });
   }
 
   acquireProjectLock(identity: ProjectIdentity): () => void {
@@ -554,6 +621,10 @@ export class StateStore {
 
   getBuild(id: string): BuildRecord | undefined {
     return this.one("SELECT * FROM builds WHERE buildId=? AND expiresAt>?", id, Date.now());
+  }
+
+  latestBuild(key: string): BuildRecord | undefined {
+    return this.one("SELECT * FROM builds WHERE projectKey=? AND expiresAt>? ORDER BY rowid DESC LIMIT 1", key, Date.now());
   }
 
   // The artifact manager owns filesystem cleanup. Never recursively delete a path from a DB row.

@@ -1,10 +1,30 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  truncateSync,
+  writeFileSync,
+} from "node:fs";
+import { link } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { loadConfig, MAX_RETAINED_BUILDS } from "../src/config.js";
+import {
+  loadConfig,
+  MAX_ASSET_BYTES,
+  MAX_FILE_READ_BYTES,
+  MAX_RETAINED_BUILDS,
+  MAX_ZIP_ENTRIES,
+  MAX_ZIP_UNCOMPRESSED_BYTES,
+} from "../src/config.js";
+import { ensureWorkspace, fileTree, readSource, withStagedZip, workspacePath } from "../src/backends/local/workspace.js";
 import {
   assertRemoteOperationAllowed,
   checkReviewPolicy,
@@ -12,8 +32,15 @@ import {
   parseReviewPolicy,
 } from "../src/overleaf/policy.js";
 import { projectKey, resolveProject, validateAlias } from "../src/overleaf/project-resolver.js";
+import { applyIncoming, reconcile } from "../src/overleaf/reconcile.js";
+import { createSnapshot, readBlob, scanWorkspace, storeBlob } from "../src/overleaf/snapshot.js";
 import { StateStore } from "../src/overleaf/state-store.js";
 import type { ProjectBinding } from "../src/overleaf/types.js";
+
+vi.mock(import("node:fs/promises"), async importOriginal => {
+  const fs = await importOriginal();
+  return { ...fs, link: vi.fn(fs.link) };
+});
 
 const projectId = "5fba97319cb7130001111111";
 const origin = "https://www.overleaf.com";
@@ -132,6 +159,19 @@ describe("project policy", () => {
     expect(() => checkReviewPolicy("protect", true)).toThrow(
       expect.objectContaining({ code: "REVIEW_METADATA_AT_RISK" }),
     );
+  });
+
+  it("applies directory globs consistently to ancestors and direct file lookups", () => {
+    const ignore = createIgnoreMatcher({ include: ["**/*.tex", "figures/"], exclude: ["draft/", "figures/private"] });
+    expect(ignore("draft/")).toBe(true);
+    expect(ignore("draft")).toBe(true); // Not included by the file patterns
+    expect(createIgnoreMatcher({ exclude: ["draft/"] })("draft")).toBe(false);
+    expect(ignore("draft/nested/file.tex")).toBe(true);
+    expect(ignore("sections/")).toBe(false);
+    expect(ignore("sections/intro.tex")).toBe(false);
+    expect(ignore("figures/plot.pdf")).toBe(false);
+    expect(ignore("figures/private/plot.pdf")).toBe(true);
+    expect(ignore("figures/.git/config")).toBe(true);
   });
 });
 
@@ -355,5 +395,230 @@ describe("private state", () => {
     expect(store.getBuild("1")).toBeUndefined();
     expect(store.pruneBuilds()).toHaveLength(MAX_RETAINED_BUILDS);
     expect(store.pruneBuilds()).toHaveLength(0);
+  });
+});
+
+describe("three-way reconciliation", () => {
+  const entries = (sha?: string) =>
+    sha ? [{ path: "main.tex", kind: "doc" as const, sha256: sha.repeat(64) }] : [];
+
+  it.each([
+    // B, L, R, expected classification. Absence denotes an addition/deletion.
+    ["a", "a", "a", "converged"],
+    ["a", "b", "b", "converged"],
+    ["a", undefined, undefined, "converged"],
+    ["a", "a", "b", "incoming"],
+    ["a", "a", undefined, "incoming"],
+    [undefined, undefined, "b", "incoming"],
+    ["a", "b", "a", "outgoing"],
+    ["a", undefined, "a", "outgoing"],
+    [undefined, "b", undefined, "outgoing"],
+    ["a", "b", "c", "conflict"],
+    ["a", undefined, "b", "conflict"],
+    ["a", "b", undefined, "conflict"],
+    [undefined, "b", "c", "conflict"],
+  ])("classifies B=%s L=%s R=%s as %s", (b, l, r, status) => {
+    const local = createSnapshot("p", "local", entries(l));
+    const remote = createSnapshot("p", "web", entries(r));
+    expect(reconcile(entries(b), local, remote, { associated: true })).toMatchObject([{ path: "main.tex", status }]);
+  });
+
+  it("blocks first association of a nonempty directory while allowing an empty destination", () => {
+    const remote = createSnapshot("p", "web", entries("a"));
+    expect(reconcile([], createSnapshot("p", "local", entries("b")), remote)).toMatchObject([
+      { status: "first_association_conflict" },
+    ]);
+    expect(reconcile([], createSnapshot("p", "local", []), remote)).toMatchObject([{ status: "incoming" }]);
+  });
+});
+
+describe("managed workspaces and pull", () => {
+  let home: string;
+  let root: string;
+  const scan = () => scanWorkspace(home, root, projectKey(binding));
+  const inspect = () => scanWorkspace(home, root, projectKey(binding), {}, { storeBlobs: false });
+  const write = (name: string, text: string | Buffer) => writeFileSync(join(root, name), text);
+
+  beforeEach(async () => {
+    home = mkdtempSync(join(tmpdir(), "overleaf-workspace-"));
+    root = await ensureWorkspace(home, "paper");
+  });
+  afterEach(() => rmSync(home, { recursive: true, force: true }));
+
+  it("can compare local files without retaining unpublished bytes in the blob store", async () => {
+    write("draft.tex", "private");
+    const current = await inspect();
+    expect(existsSync(join(home, "blobs"))).toBe(false);
+    expect(current.snapshotId).toBe((await scan()).snapshotId);
+  });
+
+  it("bounds the number of managed workspace files", async () => {
+    for (let i = 0; i <= MAX_ZIP_ENTRIES; i++) write(i + ".tex", "");
+    await expect(inspect()).rejects.toMatchObject({ code: "OUTPUT_LIMIT_EXCEEDED" });
+  }, 15_000);
+
+  it("bounds total workspace bytes even across individual files within the asset limit", async () => {
+    for (let i = 0; i <= MAX_ZIP_UNCOMPRESSED_BYTES / MAX_ASSET_BYTES; i++) {
+      write(i + ".pdf", "");
+      truncateSync(join(root, i + ".pdf"), MAX_ASSET_BYTES);
+    }
+    await expect(inspect()).rejects.toMatchObject({ code: "OUTPUT_LIMIT_EXCEEDED" });
+  });
+
+  it("leaves originals in place on filesystems that cannot install or restore without clobbering", async () => {
+    write("main.tex", "original");
+    write("deleted.tex", "original");
+    const base = await inspect();
+    const sha256 = await storeBlob(home, Buffer.from("replacement"));
+    const remote = createSnapshot(projectKey(binding), "web", [{ path: "main.tex", kind: "doc", sha256 }]);
+    const unsupported = Object.assign(new Error("unsupported"), { code: "ENOTSUP" });
+    const links = vi.mocked(link).mockRejectedValue(unsupported);
+    try {
+      const result = await applyIncoming(home, root, reconcile(base.entries, base, remote));
+      expect(result.applied).toEqual([]);
+      expect(result.failed).toEqual([
+        { path: "deleted.tex", code: "CAPABILITY_UNAVAILABLE" },
+        { path: "main.tex", code: "CAPABILITY_UNAVAILABLE" },
+      ]);
+      expect(readdirSync(root).sort()).toEqual(["deleted.tex", "main.tex"]);
+      for (const name of ["main.tex", "deleted.tex"]) expect(readFileSync(join(root, name), "utf8")).toBe("original");
+    } finally {
+      links.mockRestore();
+    }
+  });
+
+  it("tracks only managed inputs and keeps the same snapshot identity across backends", async () => {
+    expect(root).toBe(join(home, "workspaces", "paper", "source"));
+    for (const dir of ["figures", "draft", ".git"]) mkdirSync(join(root, dir));
+    for (const file of ["main.pdf", "appendix.pdf", "main.aux", ".git/config", ".env", "draft/idea.tex", "refs.bib"])
+      write(file, "untracked");
+    write("main.tex", "abc");
+    write("figures/plot.pdf", "%PDF");
+    const policy = { ...binding, include: ["**/*.tex", "**/*.pdf"] };
+    const current = () => scanWorkspace(home, root, "p", policy);
+    const first = await current();
+    expect(first.entries).toMatchObject([
+      { path: "figures/plot.pdf", size: 4, kind: "file" },
+      { path: "main.tex", size: 3, kind: "doc", sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" },
+    ]);
+    const remote = createSnapshot("p", "web", [...first.entries].reverse());
+    expect(remote.manifestHash).toBe(first.manifestHash);
+    expect(remote.snapshotId).toBe(first.snapshotId);
+    expect(fileTree(first, { depth: 1 }).map(e => e.path)).toEqual(["main.tex"]);
+    expect(fileTree(first, { path: "figures" }).map(e => e.path)).toEqual(["figures/plot.pdf"]);
+    write("main.pdf", "new output");
+    expect((await current()).snapshotId).toBe(first.snapshotId);
+    write("main.tex", "ABC");
+    expect((await current()).snapshotId).not.toBe(first.snapshotId);
+    expect((await readBlob(home, first.entries[1].sha256)).toString()).toBe("abc");
+    if (process.platform !== "win32") {
+      for (const path of [root, join(home, "blobs")]) expect(statSync(path).mode & 0o777).toBe(0o700);
+      expect(statSync(join(home, "blobs", first.entries[1].sha256)).mode & 0o777).toBe(0o600);
+    }
+  });
+
+  it("rejects redirected paths, unsafe workspace IDs and corrupted blobs", async () => {
+    expect(() => workspacePath(home, "../other")).toThrow();
+    symlinkSync(root, join(home, "workspaces", "other"), "junction");
+    await expect(ensureWorkspace(home, "other")).rejects.toThrow();
+    symlinkSync(home, join(root, "redirect"), "junction");
+    await expect(scan()).rejects.toThrow();
+    await expect(readSource(root, "redirect/secret")).rejects.toThrow();
+    const id = await storeBlob(home, Buffer.from("original"));
+    writeFileSync(join(home, "blobs", id), "corrupt");
+    await expect(readBlob(home, id)).rejects.toThrow();
+    await expect(readBlob(home, "../secret")).rejects.toThrow();
+  });
+
+  it("allows bounded UTF-8 lines only, enforcing the workspace ignore policy", async () => {
+    write("main.tex", "one\r\n論文\r\nthree");
+    expect(await readSource(root, "main.tex", { startLine: 2, endLine: 2 })).toMatchObject({
+      text: "論文", totalLines: 3, startLine: 2, endLine: 2,
+    });
+    await expect(readSource(root, "main.tex", { startLine: 2, endLine: 1 })).rejects.toMatchObject({ code: "INVALID_ARGS" });
+    write(".env", "secret");
+    await expect(readSource(root, ".env")).rejects.toMatchObject({ code: "POLICY_DENIED" });
+    await expect(readSource(root, "main.tex", { exclude: ["*.tex"] })).rejects.toMatchObject({ code: "POLICY_DENIED" });
+    mkdirSync(join(root, "draft"));
+    write("draft/main.tex", "private draft");
+    await expect(readSource(root, "draft/main.tex", { exclude: ["draft"] })).rejects.toMatchObject({
+      code: "POLICY_DENIED",
+    });
+    await expect(readSource(join(root, "missing"), "main.tex")).rejects.toMatchObject({ code: "INVALID_PATH" });
+    write("binary.tex", Buffer.from([0xff, 0xff]));
+    await expect(readSource(root, "binary.tex")).rejects.toMatchObject({ code: "INVALID_ARGS" });
+    write("huge.tex", Buffer.alloc(MAX_FILE_READ_BYTES + 1));
+    await expect(readSource(root, "huge.tex")).rejects.toMatchObject({ code: "OUTPUT_LIMIT_EXCEEDED" });
+  });
+
+  it("checks archive validity before staging and cleans up after an interrupted import", async () => {
+    await expect(withStagedZip(home, Buffer.alloc(1), async () => true)).rejects.toMatchObject({
+      code: "PROTOCOL_UNSUPPORTED",
+    });
+    const emptyArchive = Buffer.alloc(22);
+    emptyArchive.writeUInt32LE(0x06054b50);
+    let staging = "";
+    await expect(withStagedZip(home, emptyArchive, async dir => {
+      staging = dir;
+      expect(existsSync(dir)).toBe(true);
+      throw new Error("interrupted");
+    })).rejects.toThrow("interrupted");
+    expect(staging).toBeTruthy();
+    expect(existsSync(staging)).toBe(false);
+  });
+
+  it("applies clean edits, additions and deletions but preserves local edits, even after the scan", async () => {
+    for (const name of ["base", "conflict", "edited", "late", "removed"]) write(name, "base");
+    const base = await scan();
+    write("conflict", "ours");
+    write("edited", "ours");
+    const local = await scan();
+    const sha256 = await storeBlob(home, Buffer.from("theirs"));
+    const remote = createSnapshot(projectKey(binding), "web", [
+      ...["base", "conflict", "late", "new/doc"].map(path => ({ path, sha256, kind: "doc" as const })),
+      base.entries.find(e => e.path === "edited")!,
+    ]);
+    const changes = reconcile(base.entries, local, remote);
+    write("late", "last minute");
+    const result = await applyIncoming(home, root, changes);
+    expect(result).toMatchObject({
+      applied: ["base", "new/doc", "removed"],
+      skipped: ["conflict", "edited"],
+      failed: [{ path: "late", code: "STALE_BASE" }],
+      partial: true,
+    });
+    for (const name of ["base", "new/doc"]) expect(readFileSync(join(root, name), "utf8")).toBe("theirs");
+    for (const name of ["conflict", "edited"]) expect(readFileSync(join(root, name), "utf8")).toBe("ours");
+    expect(readFileSync(join(root, "late"), "utf8")).toBe("last minute");
+    expect(readdirSync(root).sort()).toEqual(["base", "conflict", "edited", "late", "new"]);
+  });
+
+  it("does not follow symlinks or replace files created after the scan", async () => {
+    const sha256 = await storeBlob(home, Buffer.from("unsafe overwrite"));
+    const remote = createSnapshot(projectKey(binding), "web", [
+      { path: "link/escape", sha256, kind: "file" },
+      { path: "note.tex", sha256, kind: "doc" },
+    ]);
+    const changes = reconcile([], await scan(), remote);
+    write("note.tex", "last minute");
+    symlinkSync(home, join(root, "link"), "junction");
+    const result = await applyIncoming(home, root, changes);
+    expect(result.applied).toEqual([]);
+    expect(result.failed.map(f => f.path)).toEqual(["link/escape", "note.tex"]);
+    expect(existsSync(join(home, "escape"))).toBe(false);
+    expect(readFileSync(join(root, "note.tex"), "utf8")).toBe("last minute");
+  });
+
+  it("retains a file edited before deletion and never includes displaced files from interrupted pulls", async () => {
+    write("note.tex", "before");
+    const base = await scan();
+    const changes = reconcile(base.entries, base, createSnapshot(projectKey(binding), "web", []));
+    write("note.tex", "after!");
+    const result = await applyIncoming(home, root, changes);
+    expect(result.failed).toEqual([{ path: "note.tex", code: "STALE_BASE" }]);
+    expect(readFileSync(join(root, "note.tex"), "utf8")).toBe("after!");
+    mkdirSync(join(root, ".mcp-to-overleaf-pull-A4fJ89"));
+    write(".mcp-to-overleaf-pull-A4fJ89/previous", "recover separately");
+    expect((await scan()).entries.map(entry => entry.path)).toEqual(["note.tex"]);
   });
 });

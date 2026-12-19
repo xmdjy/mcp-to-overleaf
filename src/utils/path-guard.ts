@@ -6,6 +6,12 @@ function invalid(): never {
   throw new OverleafMcpError("INVALID_PATH", "Unsafe or ambiguous path.");
 }
 
+/** Compare canonical filesystem paths, including directory boundaries. */
+export function isPathWithin(parent: string, child: string): boolean {
+  const delta = relative(parent, child);
+  return !isAbsolute(delta) && delta !== ".." && !delta.startsWith(".." + sep);
+}
+
 /** Use the returned canonical path for I/O, even when the final target does not exist. */
 export function validateAllowedPath(input: string, allowedRoots: readonly string[]): string {
   if (!input.trim() || input.includes("\0")) invalid();
@@ -26,8 +32,7 @@ export function validateAllowedPath(input: string, allowedRoots: readonly string
       // Configuration already canonicalizes each root. Never grant a new
       // directory access if the root is subsequently replaced with a link.
       if (!lstatSync(root, { throwIfNoEntry: false })?.isDirectory()) continue;
-      const delta = relative(realpathSync(root), target);
-      if (!isAbsolute(delta) && delta !== ".." && !delta.startsWith(".." + sep)) return target;
+      if (isPathWithin(realpathSync(root), target)) return target;
     }
   } catch {
     invalid();

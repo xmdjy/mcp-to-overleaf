@@ -92,6 +92,10 @@ export class Capabilities {
     return { local, dockerImage };
   }
 
+  async localStatus() {
+    return (await this.localCache.get("tools", false, () => this.localTools())).local;
+  }
+
   private async verify(profile: ProfileMetadata, project?: Project): Promise<WebProbe> {
     const { signal } = this.controller;
     try {
